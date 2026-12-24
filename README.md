@@ -102,12 +102,13 @@ Paper Agent 将 M5Stack PaperS3、M5Paper 等墨水屏变为常驻桌面的信�
 ## 工作方式
 
 ```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 48}}}%%
 flowchart TB
-  remote["遥控器"] -- "按键和语音" --> app["Paper Agent（电脑）"]
-  browser["浏览器（可选）"] -- "控制台" --> app
+  remote["遥控器"] -- "按键、语音" --> app["Paper Agent（电脑）"]
+  browser["浏览器"] -- "控制台" --> app
   app <-- "画面、触摸" --> paper["屏幕"]
-  app -- "播报和音乐" --> speaker["音箱"]
-  app <-- "识别、对话、合成" --> ai["AI 服务或 Ollama"]
+  app -- "声音" --> speaker["音箱"]
+  app <-- "对话、语音" --> ai["AI 模型"]
   app <-- "天气、行情" --> data["数据源"]
 ```
 
