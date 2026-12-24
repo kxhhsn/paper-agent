@@ -454,6 +454,7 @@ mod tests {
     #[test]
     fn unknown_symbols_take_no_space() {
         let mut fonts = Fonts::load();
-        assert_eq!(fonts.width("\u{1fae8}\u{e123}", digits(30)), 0);
+        // No font has these. Private characters are used by some of them.
+        assert_eq!(fonts.width("\u{fdd0}\u{1fffe}", digits(30)), 0);
     }
 }

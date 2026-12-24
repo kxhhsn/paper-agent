@@ -94,6 +94,8 @@ static volatile unsigned long blindFor = 0;
 // was not used yet, x in the upper half, or -1.
 static volatile int pretended = -1;
 static TaskHandle_t inputTask = nullptr;
+// How often the Wi-Fi was lost since the start, and the reason it gave.
+static volatile int wifiLost = 0, wifiReason = 0;
 
 // ------------------------------------------------------------------ settings
 
@@ -197,8 +199,9 @@ static void readUsb() {
       Serial.printf("%srefused\n", usb_setup::kPrefix);
     } else if (!strncmp(command, "trace", 5)) {
       tracing = strcmp(command, "trace off") != 0;
-      Serial.printf("PERF tracing %s direct=%d powered=%d memory=%u stack=%u picture=%d sum=%08x\n", tracing ? "on" : "off",
-                    direct, powered, static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+      Serial.printf("PERF tracing %s seconds=%lu wifi_lost=%d reason=%d direct=%d powered=%d memory=%u stack=%u picture=%d sum=%08x\n",
+                    tracing ? "on" : "off", millis() / 1000, wifiLost, wifiReason, direct, powered,
+                    static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
                     inputTask ? static_cast<unsigned>(uxTaskGetStackHighWaterMark(inputTask)) : 0, lastVersion,
                     static_cast<unsigned>(esp_rom_crc32_le(0, frame, picture::FRAME_SIZE)));
     } else if (!strncmp(command, "touch ", 6)) {
@@ -328,6 +331,10 @@ static void startPortal() {
 
 static bool connectWiFi() {
   WiFi.mode(WIFI_STA);
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
+    wifiLost = wifiLost + 1;
+    wifiReason = info.wifi_sta_disconnected.reason;
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   WiFi.begin(ssid.c_str(), password.c_str());
   unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
@@ -598,6 +605,8 @@ static void followPictures() {
 // Touches and keys have a task of their own. Neither a picture that arrives
 // nor one that is drawn may delay them, or miss a short touch.
 static WiFiClient touches;
+// When the last one was sent, or 0 once it was answered.
+static unsigned long sentAt = 0;
 
 // Tell the application what the user did.
 static void send(const char *body) {
@@ -615,7 +624,9 @@ static void send(const char *body) {
                         "POST %s/api/touch HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: %s\r\nX-Paper-Id: %s\r\n"
                         "Content-Type: application/json\r\nContent-Length: %u\r\n\r\n%s",
                         to.path, to.host, to.port, AGENT, deviceId, static_cast<unsigned>(strlen(body)), body);
-  if (length > 0 && length < static_cast<int>(sizeof(text))) touches.write(reinterpret_cast<const uint8_t *>(text), length);
+  if (length <= 0 || length >= static_cast<int>(sizeof(text))) return;
+  touches.write(reinterpret_cast<const uint8_t *>(text), length);
+  sentAt = millis();
 }
 
 static void sendTouch(int x, int y) {
@@ -653,7 +664,13 @@ static void watchInput(void *) {
     readInput();
     // The answers carry nothing of interest.
     uint8_t chunk[256];
-    while (touches.available() > 0 && touches.read(chunk, sizeof(chunk)) > 0) {}
+    while (touches.available() > 0 && touches.read(chunk, sizeof(chunk)) > 0) {
+      if (tracing && sentAt) {
+        Serial.printf("PERF touch answer_ms=%lu\n", millis() - sentAt);
+        endAnswer();
+      }
+      sentAt = 0;
+    }
   }
 }
 

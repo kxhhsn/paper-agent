@@ -12,7 +12,7 @@ pages.screens = {
   draw: () => `<div id="screen-lan"></div>` + layout(
     card('已连接的屏幕', '<div id="screen-list"></div>', {name: 'Tablet', hint: '同步显示的屏幕跟随遥控器，独立操作的屏幕只响应自身触摸'}) +
     card('固件安装与更新', '<div id="flash"></div>', {name: 'Usb', hint: '通过 USB 写入，支持 M5Stack PaperS3 与 M5Paper', id: 'flash-card'}),
-    card('Wi-Fi 配置', '<div id="wifi"></div>', {name: 'Wifi', hint: '通过 USB 写入，也可按屏幕上的提示用手机配置'}) +
+    card('Wi-Fi 配置', '<div id="wifi"></div>', {name: 'Wifi', hint: '通过 USB 写入，或按屏幕提示用手机配置'}) +
     card('平板与手机', '<div id="browser-screen" class="flow"></div>', {name: 'Globe', hint: '任何带浏览器的设备都可作为屏幕'})),
   enter() {
     this.watch(); if (!appInfo) loadApp(); if (!releases) this.loadReleases();

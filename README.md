@@ -102,14 +102,13 @@ Paper Agent 将 M5Stack PaperS3、M5Paper 等墨水屏变为常驻桌面的信�
 ## 工作方式
 
 ```mermaid
-flowchart LR
-  remote["遥控器"] -- "按键和语音" --> app
-  app["Paper Agent<br/>（电脑）"] -- "Wi-Fi：画面" --> paper["一块或几块屏幕"]
-  paper -- "触摸和按键" --> app
-  app -- "播报和音乐" --> speaker["音箱"]
-  app <-- "识别、对话、合成" --> ai["Ollama 或在线服务"]
-  app <-- "HTTPS" --> data["天气与行情数据源"]
+flowchart TB
+  remote["遥控器"] -- "按键和语音" --> app["Paper Agent（电脑）"]
   browser["浏览器（可选）"] -- "控制台" --> app
+  app <-- "画面、触摸" --> paper["屏幕"]
+  app -- "播报和音乐" --> speaker["音箱"]
+  app <-- "识别、对话、合成" --> ai["AI 服务或 Ollama"]
+  app <-- "天气、行情" --> data["数据源"]
 ```
 
 全部计算在电脑上完成，屏幕仅负责显示与回传触摸。两者保持长连接，画面变化时立即推送，且只传输变化的部分。
@@ -118,7 +117,7 @@ flowchart LR
 
 在 PaperS3 真机与一台 16 核的 Linux 电脑上测得：
 
-| | |
+| 项目 | 结果 |
 | --- | --- |
 | 按键到屏幕开始刷新（含 Wi-Fi 传输，中位数） | 27 ms |
 | 其中电脑生成画面 | 1.1 ms |
