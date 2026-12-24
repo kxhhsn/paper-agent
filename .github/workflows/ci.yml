@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install a Chinese font for the picture tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: Build the packages
+        run: |
+          cargo build --release
+          bash scripts/package_linux.sh target/release/paper-agent dist
+          sudo apt-get install -y ./dist/*.deb
+          paper-agent --version
+
+  # These two have less test coverage on real computers. A failure is visible
+  # but does not block a change.
+  others:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest }
+          - { name: macOS, os: macos-latest }
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+        continue-on-error: true
+
+  firmware:
+    name: Firmware
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v6
+        with:
+          path: ~/.platformio
+          key: platformio-${{ hashFiles('firmware/platformio.ini') }}
+      - run: python -m pip install platformio
+      - run: pio run -d firmware
+      - run: python scripts/merge_firmware.py papers3 dist/paper-agent-papers3-test.bin
+      - run: python scripts/merge_firmware.py m5paper dist/paper-agent-m5paper-test.bin
+      - name: Run the tests that need no device
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends zlib1g-dev
+          mkdir -p build
+          # The decompressor is the one built into the display library.
+          miniz="$(dirname "$(find firmware/.pio/libdeps -name lgfx_miniz.h | head -n 1)")"
+          g++ -std=c++17 -O2 -x c++ -c -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES -I"$miniz" "$miniz/lgfx_miniz.c" -o build/miniz.o
+          for name in test_frame_link test_refresh_plan test_picture; do
+            g++ -std=c++17 -O2 -Wall -Wextra -Werror -isystem "$miniz" -o "build/$name" "firmware/tests/$name.cpp" build/miniz.o -lz
+            "build/$name"
+          done

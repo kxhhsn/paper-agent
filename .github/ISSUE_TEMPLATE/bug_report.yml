@@ -1,0 +1,65 @@
+name: 问题报告 / Bug report
+description: 功能不正常或出错 / Something does not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        安全问题请不要在这里提交，按 SECURITY.md 私下报告。贴日志前请删掉 IP、密钥和令牌。
+        For security issues, follow SECURITY.md instead. Remove IPs, keys and tokens from logs.
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / Version
+      description: 在“设置 → 版本”里 / On the page 设置
+      placeholder: 1.4.0
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及部分 / Area
+      multiple: true
+      options:
+        - 屏幕上的看板 / Dashboard on a screen
+        - 窗口、托盘、控制页 / Window, tray, control page
+        - 音乐 / Music
+        - 遥控器与语音 / Remote and voice
+        - AI 模型 / AI providers
+        - 数据源、MCP 服务、HTTP 接口 / Data sources, MCP, HTTP endpoints
+        - 安装固件和 Wi-Fi 设置 / Firmware and Wi-Fi setup
+        - 安装 / Installation
+    validations:
+      required: true
+  - type: input
+    id: devices
+    attributes:
+      label: 屏幕和遥控器的型号 / Models of screen and remote
+      placeholder: PaperS3，小米蓝牙遥控器 2 Pro
+  - type: input
+    id: system
+    attributes:
+      label: 电脑系统 / System
+      placeholder: Ubuntu 24.04, x86_64, GNOME
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么 / What happened
+      description: 期望的结果和实际的结果 / Expected and actual behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      placeholder: |
+        1.
+        2.
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / Logs
+      description: 在“设置 → 运行日志”里复制 / Copy from 设置 → 运行日志
+      render: text

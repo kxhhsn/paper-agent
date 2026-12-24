@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Paper Agent 屏幕</title>
+  <link rel="icon" href="data:,">
+  <style>
+    html, body { height: 100%; margin: 0; background: #fff; overflow: hidden; }
+    body { display: grid; place-items: center; font: 18px sans-serif; color: #555; }
+    img { width: min(100vw, 177.78vh); height: min(56.25vw, 100vh); display: block; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+    img:not([src]) { display: none; }
+    p { position: fixed; inset: auto 0 12px; margin: 0; text-align: center; background: #fffc; }
+    p:empty { display: none; }
+  </style>
+</head>
+<body><img alt="看板" draggable="false"><p role="status">正在连接…</p><script src="/static/screen.js"></script></body>
+</html>

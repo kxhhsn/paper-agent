@@ -1,0 +1,78 @@
+//! What makes the dashboard an application: window, tray, start and end.
+
+use serde::Serialize;
+
+#[cfg(target_os = "linux")]
+pub mod access;
+pub mod entry;
+#[cfg(target_os = "linux")]
+mod gtk;
+pub mod instance;
+#[cfg(target_os = "linux")]
+pub mod sites;
+#[cfg(not(target_os = "linux"))]
+#[path = "sites_native.rs"]
+pub mod sites;
+#[cfg(target_os = "linux")]
+mod tray;
+#[cfg(target_os = "linux")]
+pub mod window;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(not(target_os = "linux"))]
+mod native;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(not(target_os = "linux"))]
+use native as platform;
+
+/// Serve the desktop on the program's first thread until the user quits.
+pub use platform::run;
+
+/// Something the user asked for from the tray, the page or a second start.
+#[derive(Debug, PartialEq)]
+pub enum Request {
+    /// Show the window, with the desktop's permission to take the focus.
+    Open(Option<String>),
+    /// Show the control page in the browser.
+    Browse,
+    Autostart(bool),
+    Quit,
+}
+
+/// How much of the desktop the program uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Show the window at once.
+    Window,
+    /// Only the tray symbol, for the start at login.
+    Background,
+    /// No desktop at all.
+    Headless,
+}
+
+/// State of the desktop integration for the settings page.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Status {
+    pub autostart: bool,
+    pub in_menu: bool,
+    pub permissions: bool,
+    /// This system needs permissions for remotes and the USB port.
+    pub needs_permissions: bool,
+}
+
+pub fn status(remotes: &[String]) -> Status {
+    #[cfg(target_os = "linux")]
+    return Status {
+        autostart: entry::autostart(),
+        in_menu: entry::in_menu(),
+        permissions: access::is_installed(remotes),
+        needs_permissions: true,
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = remotes;
+        Status { autostart: entry::autostart(), in_menu: true, permissions: true, needs_permissions: false }
+    }
+}

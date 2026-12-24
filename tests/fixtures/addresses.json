@@ -1,0 +1,142 @@
+{
+"online": [
+[
+"https://api.openai.com/v1",
+{
+"ok": "https://api.openai.com/v1"
+}
+],
+[
+"http://127.0.0.1:11434",
+{
+"ok": "http://127.0.0.1:11434"
+}
+],
+[
+"http://localhost/v1/",
+{
+"ok": "http://localhost/v1"
+}
+],
+[
+"http://192.168.1.2/v1",
+{
+"ok": "http://192.168.1.2/v1"
+}
+],
+[
+"https://API.Example.com/V1/chat/completions",
+{
+"ok": "https://api.example.com/V1"
+}
+],
+[
+"https://a.b/v1/models/",
+{
+"ok": "https://a.b/v1"
+}
+],
+[
+"https://user:pw@a.b",
+{
+"err": "请填写有效的在线 AI 基础地址，使用 HTTPS（本机测试可用 HTTP），不含账号、参数或密钥。"
+}
+],
+[
+"https://a.b?x=1",
+{
+"err": "请填写有效的在线 AI 基础地址，使用 HTTPS（本机测试可用 HTTP），不含账号、参数或密钥。"
+}
+],
+[
+"https://a.b#x",
+{
+"err": "请填写有效的在线 AI 基础地址，使用 HTTPS（本机测试可用 HTTP），不含账号、参数或密钥。"
+}
+],
+[
+"https://a.b:0",
+{
+"err": "请填写有效的在线 AI 基础地址，使用 HTTPS（本机测试可用 HTTP），不含账号、参数或密钥。"
+}
+],
+[
+"https://a.b:",
+{
+"err": "请填写有效的在线 AI 基础地址，使用 HTTPS（本机测试可用 HTTP），不含账号、参数或密钥。"
+}
+],
+[
+"https://a.b:99999",
+{
+"err": "请填写有效的在线 AI 基础地址，使用 HTTPS（本机测试可用 HTTP），不含账号、参数或密钥。"
+}
+],
+[
+"ftp://a.b",
+{
+"err": "请填写有效的在线 AI 基础地址，使用 HTTPS（本机测试可用 HTTP），不含账号、参数或密钥。"
+}
+],
+[
+"",
+{
+"err": "请填写有效的在线 AI 基础地址，使用 HTTPS（本机测试可用 HTTP），不含账号、参数或密钥。"
+}
+],
+[
+"https://",
+{
+"err": "请填写有效的在线 AI 基础地址，使用 HTTPS（本机测试可用 HTTP），不含账号、参数或密钥。"
+}
+],
+[
+"https://a b",
+{
+"err": "请填写有效的在线 AI 基础地址，使用 HTTPS（本机测试可用 HTTP），不含账号、参数或密钥。"
+}
+],
+[
+"https://a.b/音",
+{
+"err": "请填写有效的在线 AI 基础地址，使用 HTTPS（本机测试可用 HTTP），不含账号、参数或密钥。"
+}
+],
+[
+"https://[::1]/v1",
+{
+"ok": "https://[::1]/v1"
+}
+],
+[
+"http://[::1]:80/v1",
+{
+"ok": "http://[::1]:80/v1"
+}
+],
+[
+"https://a%41.b",
+{
+"err": "请填写有效的在线 AI 基础地址，使用 HTTPS（本机测试可用 HTTP），不含账号、参数或密钥。"
+}
+],
+[
+"https://a.b\\c",
+{
+"err": "请填写有效的在线 AI 基础地址，使用 HTTPS（本机测试可用 HTTP），不含账号、参数或密钥。"
+}
+],
+[
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+{
+"err": "请填写有效的在线 AI 基础地址，使用 HTTPS（本机测试可用 HTTP），不含账号、参数或密钥。"
+}
+],
+[
+" https://a.b/ ",
+{
+"ok": "https://a.b"
+}
+]
+]
+}

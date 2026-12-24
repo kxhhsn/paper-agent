@@ -1,0 +1,509 @@
+//! The API of the control page and of the panel.
+
+mod common;
+
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use common::Bench;
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+
+#[tokio::test]
+async fn the_panel_gets_pictures_and_sends_touches() {
+    let b = Bench::new(json!({})).await;
+    let panel = "192.168.1.50";
+    let (status, headers, body) = b.request("GET", "/api/picture?after=-1", Value::Null, panel, &[]).await;
+    assert_eq!(status, 200);
+    let version: i64 = headers["x-frame-version"].to_str().unwrap().parse().unwrap();
+    assert!(version > 0 && version < 1 << 31, "firmware keeps the version in 32 bits");
+    // One bit for every pixel, then a byte about the shades and their area.
+    let plane = |body: &[u8]| {
+        let mut bits = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(body), &mut bits).unwrap();
+        bits
+    };
+    let first = plane(&body);
+    assert_eq!((first.len(), &first[64_800..]), (64_809, &[0; 9][..]), "a page without shades");
+    assert!(headers.get("x-frame-base").is_none() && headers["x-idle"] == "0");
+    // It is the picture that a browser shows.
+    let (_, _, png) = b.request("GET", "/api/screen.png?after=-1", Value::Null, panel, &[]).await;
+    let seen = image::load_from_memory(&png).unwrap().to_luma8();
+    assert_eq!(seen.dimensions(), (960, 540));
+    let byte = |run: &[u8]| run.iter().fold(0, |bits, v| bits << 1 | (*v >= 128) as u8);
+    assert!(seen.as_raw().chunks(8).map(byte).eq(first[..64_800].iter().copied()));
+    let screens = b.api("GET", "/api/state", Value::Null).await.1["screens"].clone();
+    assert_eq!((screens[0]["id"].as_str(), screens[0]["online"].as_bool()), (Some("ip:192.168.1.50"), Some(true)));
+
+    // An unchanged picture costs no body.
+    let same = format!("/api/picture?after={version}");
+    let (status, headers, body) = b.request("GET", &same, Value::Null, panel, &[]).await;
+    assert_eq!((status, body.len()), (StatusCode::NOT_MODIFIED, 0));
+    assert_eq!(headers["x-frame-version"], version.to_string().as_str());
+
+    // Touching the middle card opens the weather page.
+    let (status, _, _) = b.request("POST", "/api/touch", json!({"x": 480, "y": 270}), panel, &[]).await;
+    assert_eq!(status, 200);
+    let (status, headers, _) = b.request("GET", &same, Value::Null, panel, &[]).await;
+    assert_eq!(status, 200);
+    let newer: i64 = headers["x-frame-version"].to_str().unwrap().parse().unwrap();
+    assert!(newer > version);
+    // The volume appears for a moment. Only that much is sent.
+    b.core.action("", "volume_up", false).await.unwrap();
+    let (_, headers, part) = b.request("GET", &format!("/api/picture?after={newer}"), Value::Null, panel, &[]).await;
+    assert_eq!(headers["x-frame-base"], newer.to_string().as_str());
+    assert!(part.len() < 4000 && plane(&part)[..64_800].iter().filter(|b| **b != 0).count() < 8000, "{}", part.len());
+    assert_eq!(b.api("GET", "/api/state", Value::Null).await.1["page"], "weather");
+    let (status, answer) = b.api("POST", "/api/touch", json!({"x": 960, "y": 1})).await;
+    assert_eq!((status, answer["error"].as_str()), (StatusCode::BAD_REQUEST, Some("坐标越界")));
+}
+
+#[tokio::test]
+async fn a_waiting_panel_gets_the_next_picture_at_once() {
+    let b = Bench::new(json!({})).await;
+    let about = [
+        ("user-agent", "PaperAgentFirmware/1.1.0"),
+        ("x-paper-id", "7CDFA1B2C3D4"),
+        ("x-paper-model", "PaperS3"),
+        ("x-paper-battery", "83"),
+        ("x-paper-signal", "-52"),
+    ];
+    let get = async |path: &str| b.request("GET", path, Value::Null, "192.168.1.50", &about).await;
+    let version = get("/api/picture?after=-1&wait=10").await.1["x-frame-version"].to_str().unwrap().to_string();
+    let started = std::time::Instant::now();
+    let waiting = format!("/api/picture?after={version}&wait=10");
+    let change = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        b.core.action("", "open_music", false).await.unwrap();
+    };
+    let ((status, headers, _), _) = tokio::join!(get(&waiting), change);
+    assert_eq!(status, 200);
+    assert_ne!(headers["x-frame-version"].to_str().unwrap(), version);
+    let took = started.elapsed();
+    assert!(took > Duration::from_millis(140) && took < Duration::from_millis(600), "{took:?}");
+    // The screen learns whose it is, and does not follow another computer.
+    let id = headers["x-agent-id"].to_str().unwrap().to_string();
+    assert_eq!(b.api("GET", "/api/state", Value::Null).await.1["app"]["id"], json!(id));
+    // Without a change the answer comes after the given time.
+    let version = headers["x-frame-version"].to_str().unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(get(&format!("/api/picture?after={version}&wait=1")).await.0, StatusCode::NOT_MODIFIED);
+    assert!(started.elapsed() >= Duration::from_millis(990));
+    let state = b.api("GET", "/api/state", Value::Null).await.1;
+    assert_eq!(
+        state["screens"],
+        json!([{"id": "7cdfa1b2c3d4", "name": "", "show": "", "online": true, "address": "192.168.1.50",
+            "model": "PaperS3", "firmware": "1.1.0", "battery": 83, "signal": -50}])
+    );
+}
+
+#[tokio::test]
+async fn every_screen_can_have_its_own_page() {
+    let b = Bench::new(json!({})).await;
+    let screens = json!([{"id": "aaaa00000001", "name": "厨房", "show": "music"}, {"id": "aaaa00000002", "name": "书房", "show": "own"}]);
+    assert_eq!(b.api("POST", "/api/config", json!({"screens": screens})).await.0, 200);
+    let frame = async |id: &str, after: &str| {
+        let path = format!("/api/screen.png?after={after}");
+        let (status, headers, body) = b.request("GET", &path, Value::Null, "192.168.1.50", &[("x-paper-id", id)]).await;
+        (status, headers["x-frame-version"].to_str().unwrap().to_string(), body)
+    };
+    let (_, kitchen, music) = frame("aaaa00000001", "-1").await;
+    let (_, study, home) = frame("aaaa00000002", "-1").await;
+    let (_, shared, same) = frame("aaaa00000003", "-1").await;
+    assert!(music != home && home == same, "two of them show the start page");
+    assert!(kitchen != study && study != shared, "but no two share a version");
+    // The remote and the page move the shared view only.
+    b.core.action("", "open_weather", false).await.unwrap();
+    assert_eq!(frame("aaaa00000001", &kitchen).await.0, StatusCode::NOT_MODIFIED);
+    assert_eq!(frame("aaaa00000002", &study).await.0, StatusCode::NOT_MODIFIED);
+    assert_eq!(frame("aaaa00000003", &shared).await.0, 200);
+    // A touch moves the screen that was touched.
+    let touch = |id: &'static str, x: i32, y: i32| {
+        let b = &b;
+        async move {
+            b.request("POST", "/api/touch", json!({"x": x, "y": y}), "192.168.1.50", &[("x-paper-id", id)]).await.0
+        }
+    };
+    assert_eq!(touch("aaaa00000002", 800, 300).await, 200);
+    assert_eq!(frame("aaaa00000002", &study).await.2, music, "the last card opens the music");
+    assert_eq!(touch("aaaa00000001", 40, 40).await, 200);
+    assert_eq!(frame("aaaa00000001", &kitchen).await.0, StatusCode::NOT_MODIFIED, "a fixed page has no way back");
+    assert_eq!(b.api("GET", "/api/state", Value::Null).await.1["page"], "weather");
+    // Following again shows what the others show.
+    let screens = json!([{"id": "aaaa00000001", "name": "厨房", "show": ""}]);
+    assert_eq!(b.api("POST", "/api/config", json!({"screens": screens})).await.0, 200);
+    let (_, _, now) = frame("aaaa00000001", &kitchen).await;
+    assert_eq!(now, frame("aaaa00000003", "-1").await.2);
+    let (status, headers, _) =
+        b.request("GET", "/api/preview.png?screen=aaaa00000001", Value::Null, "127.0.0.1", &[]).await;
+    assert_eq!((status, headers["content-type"].to_str().unwrap()), (StatusCode::OK, "image/png"));
+    let state = b.api("GET", "/api/state", Value::Null).await.1;
+    let names: Vec<&str> = state["screens"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["厨房", "", ""], "screens without a name are listed as well");
+}
+
+#[tokio::test]
+async fn any_browser_can_be_a_screen() {
+    let b = Bench::new(json!({})).await;
+    let tablet = "192.168.1.70";
+    let (status, _, page) = b.request("GET", "/screen", Value::Null, tablet, &[]).await;
+    assert!(status == 200 && String::from_utf8(page).unwrap().contains("/static/screen.js"));
+    assert_eq!(b.request("GET", "/static/screen.js", Value::Null, tablet, &[]).await.0, 200);
+    let id = [("x-paper-id", "web-0a1b2c3d")];
+    let (status, headers, body) = b.request("GET", "/api/screen.png?after=-1", Value::Null, tablet, &id).await;
+    assert_eq!(
+        (status, &body[1..4], headers["content-type"].to_str().unwrap()),
+        (StatusCode::OK, &b"PNG"[..], "image/png")
+    );
+    let own = [("x-paper-id", "web-0a1b2c3d"), ("origin", "http://127.0.0.1:8765"), ("sec-fetch-site", "same-origin")];
+    assert_eq!(b.request("POST", "/api/touch", json!({"x": 480, "y": 300}), tablet, &own).await.0, 200);
+    let state = b.api("GET", "/api/state", Value::Null).await.1;
+    assert_eq!((state["page"].as_str(), state["screens"][0]["id"].as_str()), (Some("weather"), Some("web-0a1b2c3d")));
+}
+
+#[tokio::test]
+async fn remotes_have_their_own_keys_and_long_presses() {
+    let remotes = json!([
+        {"address": "AA:BB:CC:DD:EE:FF", "name": "小米蓝牙语音遥控器", "keys": {"KEY_TV": "open_clock"},
+         "hold": {"KEY_HOMEPAGE": "open_music"}},
+        {"address": "input:2.4G Receiver", "name": "客厅", "keys": {"KEY_TV": "open_assets"}}]);
+    let b = Bench::new(json!({"remotes": remotes})).await;
+    let page = async || {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        b.api("GET", "/api/state", Value::Null).await.1["page"].as_str().unwrap().to_string()
+    };
+    let press = |address: &str, key: &str| {
+        b.core.on_key(address, key, 1);
+        b.core.on_key(address, key, 0);
+    };
+    press("AA:BB:CC:DD:EE:FF", "KEY_TV");
+    assert_eq!(page().await, "clock");
+    press("input:2.4G Receiver", "KEY_TV");
+    assert_eq!(page().await, "assets");
+    // A short press of a key with two meanings acts when the key comes up.
+    b.core.on_key("AA:BB:CC:DD:EE:FF", "KEY_HOMEPAGE", 1);
+    assert_eq!(page().await, "assets");
+    b.core.on_key("AA:BB:CC:DD:EE:FF", "KEY_HOMEPAGE", 0);
+    assert_eq!(page().await, "home");
+    b.core.on_key("AA:BB:CC:DD:EE:FF", "KEY_HOMEPAGE", 1);
+    tokio::time::sleep(Duration::from_millis(560)).await;
+    assert_eq!(page().await, "music");
+    b.core.on_key("AA:BB:CC:DD:EE:FF", "KEY_HOMEPAGE", 0);
+    assert_eq!(page().await, "music", "letting go does nothing more");
+    // The keys of a real Xiaomi remote. Its voice key is a key as well, but
+    // must not turn a page while somebody starts to speak.
+    b.core.on_key("AA:BB:CC:DD:EE:FF", "KEY_F5", 1);
+    assert_eq!(page().await, "music");
+    press("AA:BB:CC:DD:EE:FF", "KEY_HOME");
+    assert_eq!(page().await, "home");
+    press("AA:BB:CC:DD:EE:FF", "KEY_GRAVE");
+    assert_eq!(page().await, "clock");
+    let state = b.api("GET", "/api/state", Value::Null).await.1;
+    assert!(!state["remotes"][0]["seen"].as_array().unwrap().contains(&json!("KEY_F5")));
+    assert_eq!(state["remotes"][0]["names"]["KEY_GRAVE"], json!({"name": "TV", "usual": "tv"}));
+    assert_eq!(
+        (state["remotes"][0]["last"].as_str(), state["remotes"][0]["presses"].as_u64()),
+        (Some("KEY_GRAVE"), Some(5))
+    );
+    assert_eq!(state["remotes"][1]["names"]["KEY_TV"]["name"], "TV");
+    assert_eq!(state["config"]["remotes"][0]["model"], "xiaomi2");
+    for bad in [
+        json!([{"address": "x"}]),
+        json!([{"address": "AA:BB:CC:DD:EE:FF", "keys": {"KEY_UP": "reboot"}}]),
+        json!([{"address": "AA:BB:CC:DD:EE:FF"}, {"address": "aa-bb-cc-dd-ee-ff"}]),
+    ] {
+        assert_eq!(b.api("POST", "/api/config", json!({"remotes": bad})).await.0, 400, "{bad}");
+    }
+    let (_, list) = b.api("GET", "/api/remotes", Value::Null).await;
+    assert!(list["catalog"]["models"].as_array().unwrap().len() == 3 && list["catalog"]["actions"].is_array());
+}
+
+#[tokio::test]
+async fn an_unused_screen_goes_back_to_the_clock() {
+    let b = Bench::new(json!({"idle_page": "clock", "idle_minutes": 1})).await;
+    b.core.action("", "open_weather", false).await.unwrap();
+    // Wait inside of the program, not in the test.
+    b.core.pretend_idle(Duration::from_secs(61));
+    let _viewer = b.core.viewer();
+    let running = tokio::spawn(b.core.clone().run());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(b.api("GET", "/api/state", Value::Null).await.1["page"], "clock");
+    b.core.action("", "confirm", false).await.unwrap();
+    assert_eq!(b.api("GET", "/api/state", Value::Null).await.1["page"], "home");
+    running.abort();
+}
+
+#[tokio::test]
+async fn desktop_actions_need_this_computer() {
+    let mut b = Bench::new(json!({})).await;
+    b.core.set_app(b.core.app().merge(&json!({"web_control": true})).unwrap());
+    let quit = json!({"action": "quit"});
+    assert_eq!(b.request("POST", "/api/app/action", quit.clone(), "192.168.1.60", &[]).await.0, StatusCode::FORBIDDEN);
+    assert!(b.requests.try_recv().is_err());
+    assert_eq!(b.api("POST", "/api/app/action", quit).await.0, 200);
+    assert_eq!(b.requests.try_recv(), Ok(paper_agent::desktop::Request::Quit));
+    assert_eq!(b.api("POST", "/api/app/action", json!({"action": "format"})).await.0, 400);
+    let (_, info) = b.api("GET", "/api/app", Value::Null).await;
+    assert_eq!((info["settings"]["port"].as_u64(), info["desktop"]["autostart"].is_boolean()), (Some(8765), true));
+}
+
+#[tokio::test]
+async fn other_devices_see_only_the_panel_until_allowed() {
+    let b = Bench::new(json!({})).await;
+    let phone = "192.168.1.60";
+    for path in ["/api/state", "/api/memory", "/static/page.js", "/api/app", "/api/preview.png", "/api/events"] {
+        assert_eq!(b.request("GET", path, Value::Null, phone, &[]).await.0, StatusCode::FORBIDDEN, "{path}");
+    }
+    let (status, _, page) = b.request("GET", "/", Value::Null, phone, &[]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(String::from_utf8(page).unwrap().contains("远程网页控制"));
+    assert_eq!(b.request("POST", "/api/action", json!({"action": "home"}), phone, &[]).await.0, StatusCode::FORBIDDEN);
+    b.core.set_app(b.core.app().merge(&json!({"web_control": true})).unwrap());
+    assert_eq!(b.request("GET", "/api/state", Value::Null, phone, &[]).await.0, 200);
+    b.core.set_app(b.core.app().merge(&json!({"lan": false})).unwrap());
+    assert_eq!(b.request("GET", "/api/picture", Value::Null, phone, &[]).await.0, StatusCode::FORBIDDEN);
+    b.core.set_app(b.core.app().merge(&json!({"lan": true})).unwrap());
+    // IPv4 addresses may arrive in their IPv6 form.
+    b.core.set_app(b.core.app().merge(&json!({"web_control": false})).unwrap());
+    assert_eq!(b.request("GET", "/api/state", Value::Null, "::ffff:127.0.0.1", &[]).await.0, 200);
+    assert_eq!(b.request("GET", "/api/state", Value::Null, "::ffff:192.168.1.60", &[]).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn other_sites_can_neither_read_nor_change() {
+    let b = Bench::new(json!({})).await;
+    let act = json!({"action": "open_music"});
+    for headers in [
+        &[("origin", "http://evil.example")][..],
+        &[("sec-fetch-site", "cross-site")][..],
+        &[("content-type", "text/plain")][..],
+    ] {
+        assert_eq!(
+            b.request("POST", "/api/action", act.clone(), "127.0.0.1", headers).await.0,
+            StatusCode::FORBIDDEN,
+            "{headers:?}"
+        );
+    }
+    let rebound = [("host", "evil.example:8765")];
+    assert_eq!(b.request("GET", "/api/state", Value::Null, "127.0.0.1", &rebound).await.0, StatusCode::BAD_REQUEST);
+    let own = [("origin", "http://127.0.0.1:8765"), ("sec-fetch-site", "same-origin")];
+    let (status, headers, _) = b.request("POST", "/api/action", act, "127.0.0.1", &own).await;
+    assert_eq!((status, headers["cross-origin-resource-policy"].to_str().unwrap()), (StatusCode::OK, "same-origin"));
+}
+
+#[tokio::test]
+async fn settings_are_checked_saved_and_keys_stay_secret() {
+    let b = Bench::new(json!({})).await;
+    // Only what is mentioned changes.
+    let before = b.api("GET", "/api/state", Value::Null).await.1["config"].clone();
+    let change = json!({"cities": ["北京", "上海"], "online_api_key": "sk-secret-1234567890"});
+    let (status, answer) = b.api("POST", "/api/config", change).await;
+    assert_eq!((status, answer["online_key_configured"].as_bool()), (StatusCode::OK, Some(true)));
+    let state = b.api("GET", "/api/state", Value::Null).await.1;
+    assert_eq!(state["config"]["cities"], json!(["北京", "上海"]));
+    let mut expected = before;
+    expected["cities"] = json!(["北京", "上海"]);
+    assert_eq!(state["config"], expected);
+    assert!(!state.to_string().contains("sk-secret"));
+    let (status, answer) = b.api("POST", "/api/config", json!({"cities": []})).await;
+    assert_eq!((status, answer["error"].as_str()), (StatusCode::BAD_REQUEST, Some("至少保留一个天气城市。")));
+    let again = paper_agent::config::Config::load(&b.core.paths);
+    assert_eq!(again, *b.core.config());
+    let (_, models) =
+        b.api("POST", "/api/online/models", json!({"role": "chat", "base_url": format!("{}/v1", b.url)})).await;
+    assert_eq!(models["models"], json!(["Gpt-a", "gpt-b"]));
+    let (_, models) = b.api("POST", "/api/online/models", json!({"role": "local", "base_url": b.url})).await;
+    assert_eq!(models["models"], json!(["A", "b"]));
+    b.mock.reply("OK");
+    let test = json!({"online_base_url": format!("{}/v1", b.url), "online_model": "gpt-b"});
+    assert_eq!(b.api("POST", "/api/online/test", test).await.1["ok"], true);
+    // The voice and the recognition of settings that are not saved yet.
+    b.mock.hear("今天天气怎么样");
+    let voice = json!({"audio_model": "another", "asr_provider": "local", "tts_provider": "local"});
+    let (status, trial) = b.api("POST", "/api/online/voice", voice).await;
+    assert_eq!((status, trial["words"].as_str()), (StatusCode::OK, Some("今天天气怎么样")), "{trial}");
+    assert!(trial["voice_ms"].is_u64() && trial["words_ms"].is_u64());
+    assert_eq!(b.mock.asked("/v1/audio/speech").last().unwrap().json()["model"], "another");
+    assert_eq!(b.core.config().audio_model, again.audio_model);
+    b.mock.break_path("/v1/audio/transcriptions");
+    assert_eq!(b.api("POST", "/api/online/voice", json!({})).await.0, StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn a_damaged_field_does_not_cost_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = paper_agent::paths::Paths::new(Some(dir.path().to_path_buf()));
+    std::fs::write(paths.config(), json!({"version": 3, "cities": ["北京"], "voice_volume": "loud"}).to_string())
+        .unwrap();
+    let c = paper_agent::config::Config::load(&paths);
+    assert_eq!((c.cities[0].as_str(), c.voice_volume), ("北京", 100));
+    assert!(dir.path().join("agent-config.json.invalid").exists(), "the original is kept");
+    assert_eq!(paper_agent::config::Config::load(&paths), c);
+}
+
+#[tokio::test]
+async fn memory_and_own_endpoints_are_editable() {
+    let b = Bench::new(json!({"memory_enabled": true})).await;
+    assert_eq!(b.api("POST", "/api/memory", json!({"operation": "add_fact", "fact": "我住在上海"})).await.0, 200);
+    let change = json!({"operation": "edit_fact", "fact": "我住在上海", "replacement": "我住在杭州"});
+    assert_eq!(b.api("POST", "/api/memory", change).await.0, 200);
+    assert_eq!(b.api("GET", "/api/memory", Value::Null).await.1["facts"], json!(["我住在杭州"]));
+    assert_eq!(b.api("POST", "/api/memory", json!({"operation": "nonsense"})).await.0, 400);
+    let item = json!({"id": "gold", "name": "报价", "trigger": "金价", "url": format!("{}/api/tags?q={{{{query}}}}", b.url),
+        "path": "models.0.name", "template": "结果是 {value}", "header": "X-Key", "secret": "top-secret"});
+    // An address can be tried before it is saved, and shows everything it answered.
+    let (_, answer) = b.api("POST", "/api/endpoints/test", json!({"item": item, "text": "今天 金价"})).await;
+    assert_eq!((answer["sentence"].as_str(), &answer["result"]["models"][1]["name"]), (Some("结果是 b"), &json!("A")));
+    assert!(b.core.queries.list().is_empty());
+    let (status, saved) = b.api("POST", "/api/endpoints", json!({"operation": "save", "item": item})).await;
+    assert_eq!((status, saved["items"][0]["secret_set"].as_bool()), (StatusCode::OK, Some(true)));
+    assert!(!saved.to_string().contains("top-secret"));
+    let asked = b.mock.asked("/api/tags");
+    assert_eq!(asked[0].headers["x-key"], "top-secret");
+    let page = json!({"name": "网页", "url": format!("{}/page", b.url)});
+    let (status, answer) = b.api("POST", "/api/endpoints/test", json!({"item": page})).await;
+    assert!(status == 400 && answer["error"].as_str().unwrap().contains("不是数据"));
+    assert_eq!(
+        b.api("POST", "/api/endpoints", json!({"operation": "delete", "id": "gold"})).await.1["items"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn data_sources_are_chosen_on_the_page() {
+    let b = Bench::new(json!({"weather_source": "met-norway"})).await;
+    let groups = b.api("GET", "/api/sources", Value::Null).await.1["groups"].clone();
+    let kinds: Vec<&str> = groups.as_array().unwrap().iter().map(|g| g["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["weather", "shares", "rates", "coins"]);
+    assert_eq!((&groups[0]["used"], groups[0]["sources"].as_array().unwrap().len()), (&json!("met-norway"), 5));
+    // A key is tried first. Nothing answers here, so it is not kept.
+    let key = json!({"operation": "save", "id": "weatherapi", "key": "secret-key"});
+    assert_ne!(b.api("POST", "/api/sources", key).await.0, 200);
+    let (_, answer) = b.api("POST", "/api/sources", json!({"operation": "test", "kind": "coins"})).await;
+    let coins = &answer["groups"][3]["sources"];
+    assert!(coins.as_array().unwrap().iter().all(|s| s["problem"] == "连接失败"), "{coins}");
+    assert_eq!(answer["groups"][0]["sources"][2]["key_set"], false);
+    assert_eq!(b.api("POST", "/api/sources", json!({"operation": "test", "kind": "x"})).await.0, 400);
+    for bad in [json!({"share_source": "binance"}), json!({"tools_off": ["Bad Name"]}), json!({"tools_off": "quote"})] {
+        assert_eq!(b.api("POST", "/api/config", bad.clone()).await.0, 400, "{bad}");
+    }
+    assert_eq!(b.api("POST", "/api/config", json!({"share_source": "sina", "tools_off": ["quote"]})).await.0, 200);
+}
+
+#[tokio::test]
+async fn own_prices_come_from_any_address() {
+    let b = Bench::new(json!({"quotes": [], "asset_url": ""})).await;
+    b.mock.quotes(json!([{"price": "1,026.50", "change": "-0.35%"}]));
+    let mut item = json!({"name": "金店金价", "url": format!("{}/api/v1/quotes", b.url), "unit": "元/克", "every": "30",
+        "path": "quotes.0.price", "change": "quotes.0.change", "header": "X-Key", "secret": "top-secret"});
+    let test = json!({"operation": "test", "item": item});
+    let (_, answer) = b.api("POST", "/api/quotes/own", test).await;
+    assert_eq!((&answer["price"], &answer["change"]), (&json!(1026.5), &json!(-0.35)));
+    let (status, saved) = b.api("POST", "/api/quotes/own", json!({"operation": "save", "item": item})).await;
+    assert_eq!((status, saved["items"][0]["secret_set"].as_bool()), (StatusCode::OK, Some(true)));
+    assert!(!saved.to_string().contains("top-secret"));
+    let id = saved["items"][0]["id"].as_str().unwrap().to_string();
+    b.core.load_quotes().await;
+    let quote = b.api("GET", "/api/state", Value::Null).await.1["quotes"][0].clone();
+    assert_eq!((&quote["symbol"], &quote["price"], &quote["currency"]), (&json!(id), &json!(1026.5), &json!("元/克")));
+    assert_eq!(b.mock.asked("/api/v1/quotes").last().unwrap().headers["x-key"], "top-secret");
+    // It is asked no more often than the user allows.
+    let count = b.mock.asked("/api/v1/quotes").len();
+    b.core.load_quotes().await;
+    assert_eq!(b.mock.asked("/api/v1/quotes").len(), count);
+    item["id"] = json!(id);
+    item["path"] = json!("");
+    assert_eq!(b.api("POST", "/api/quotes/own", json!({"operation": "save", "item": item})).await.0, 400);
+    b.api("POST", "/api/quotes/own", json!({"operation": "delete", "id": id})).await;
+    let (_, state) = b.api("GET", "/api/state", Value::Null).await;
+    assert_eq!((&state["config"]["quotes"], &state["quotes"]), (&json!([]), &json!([])));
+}
+
+#[tokio::test]
+async fn the_memory_is_searched_like_the_assistant_does() {
+    let b = Bench::new(json!({"memory_enabled": true})).await;
+    for i in 0..25 {
+        b.core.memory.append(&format!("第 {i} 个问题"), "回答").unwrap();
+    }
+    b.core.memory.append("我把车停在了地下二层", "好的。").unwrap();
+    let page = b.api("GET", "/api/memory", Value::Null).await.1;
+    assert_eq!((page["turns"].as_array().unwrap().len(), &page["total"]), (20, &json!(26)));
+    assert_eq!(page["turns"][0]["transcript"], "我把车停在了地下二层", "the latest comes first");
+    assert!(page["turns"][0]["time"].as_str().unwrap().starts_with("今天"));
+    assert_eq!(b.api("GET", "/api/memory?from=20", Value::Null).await.1["turns"].as_array().unwrap().len(), 6);
+    // 停车位置
+    let found = b.api("GET", "/api/memory?q=%E5%81%9C%E8%BD%A6%E4%BD%8D%E7%BD%AE", Value::Null).await.1;
+    assert_eq!((&found["found"], &found["turns"][0]["transcript"]), (&json!(1), &json!("我把车停在了地下二层")));
+    let turn = json!({"operation": "delete_turn", "transcript": "我把车停在了地下二层", "at": found["turns"][0]["at"]});
+    assert_eq!(b.api("POST", "/api/memory", turn).await.0, 200);
+    assert_eq!(b.api("GET", "/api/memory", Value::Null).await.1["total"], 25);
+}
+
+#[tokio::test]
+async fn the_start_page_can_be_arranged_while_the_screens_show_something_else() {
+    let b = Bench::new(json!({})).await;
+    let picture = async |query: &str| {
+        b.request("GET", &format!("/api/preview.png{query}"), Value::Null, "127.0.0.1", &[]).await.2
+    };
+    let start = picture("?page=home").await;
+    b.core.action("", "open_music", false).await.unwrap();
+    assert_ne!(picture("").await, start);
+    assert_eq!(picture("?page=home").await, start);
+}
+
+#[tokio::test]
+async fn pages_only_receive_what_changed() {
+    let b = Bench::new(json!({})).await;
+    b.core.set_app(b.core.app().merge(&json!({"port": 18099, "lan": false})).unwrap());
+    let address = b.app.server().listen().await.unwrap();
+    let url = format!("ws://{address}/api/events");
+    let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let mut next = async || {
+        let message = tokio::time::timeout(Duration::from_secs(3), socket.next()).await.unwrap().unwrap().unwrap();
+        serde_json::from_str::<Value>(message.to_text().unwrap()).unwrap()
+    };
+    let first = next().await;
+    assert!(first["config"].is_object() && first["page"] == "home");
+    assert!(first["build"].as_str().unwrap().starts_with(env!("CARGO_PKG_VERSION")), "{}", first["build"]);
+    b.core.action("", "open_music", false).await.unwrap();
+    // Unrelated background updates may arrive first.
+    let change = loop {
+        let change = next().await;
+        assert!(change.get("config").is_none(), "{change}");
+        if change.get("page").is_some() {
+            break change;
+        }
+    };
+    assert_eq!(change["page"], "music");
+    assert!(change["frame"].as_i64() > first["frame"].as_i64());
+    let foreign =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url.as_str()).map(|mut r| {
+            r.headers_mut().insert("origin", "http://evil.example".parse().unwrap());
+            r
+        });
+    assert!(tokio_tungstenite::connect_async(foreign.unwrap()).await.is_err());
+}
+
+#[tokio::test]
+async fn quotes_arrive_while_somebody_looks() {
+    let b = Bench::new(json!({"asset_symbols": ["B", "A"]})).await;
+    b.mock.quotes(json!([{"symbol": "A", "name": "甲", "price": 1}, {"symbol": "B", "name": "乙", "price": 2}]));
+    let running = tokio::spawn(b.core.clone().run());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(b.mock.asked("/api/v1/quotes").is_empty(), "nobody is looking");
+    let viewer = b.core.viewer();
+    let end = std::time::Instant::now() + Duration::from_secs(3);
+    while b.api("GET", "/api/state", Value::Null).await.1["quotes"].as_array().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < end);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(viewer);
+    running.abort();
+    b.core.action("", "open_assets", false).await.unwrap();
+    assert!(
+        !b.mock.asked("/api/v1/history").is_empty() || {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            !b.mock.asked("/api/v1/history").is_empty()
+        }
+    );
+}

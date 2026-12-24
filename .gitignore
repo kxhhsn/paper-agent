@@ -1,0 +1,19 @@
+/target/
+/dist/
+/firmware/.pio/
+.vscode/
+.idea/
+__pycache__/
+*.log
+
+# Data of a running program, in case it is started with --data-dir here
+/data/
+.env
+.mcp-*.json
+.online-ai-key
+.muse-model-key
+.weather-key
+agent-config.json*
+app-settings.json
+conversation-memory.json
+custom-tools.json

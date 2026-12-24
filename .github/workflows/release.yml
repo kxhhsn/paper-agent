@@ -1,0 +1,147 @@
+name: Release
+
+# Push a tag such as v1.0.0 to build and publish that version.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: read
+        name: Compare the tag with Cargo.toml
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "::error::The tag is $GITHUB_REF_NAME but Cargo.toml says $version"; exit 1; }
+          grep -q "^## \[$version\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  firmware:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install platformio
+      - run: pio run -d firmware
+      - run: |
+          for board in papers3 m5paper; do
+            python scripts/merge_firmware.py "$board" "dist/paper-agent-$board-${GITHUB_REF_NAME}.bin"
+          done
+          cp firmware/THIRD-PARTY-LICENSES.txt dist/firmware-licenses.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: firmware
+          path: dist/*
+
+  linux:
+    needs: version
+    strategy:
+      matrix:
+        # The oldest system whose C library the program should work with.
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked
+      - run: bash scripts/package_linux.sh target/release/paper-agent dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.os }}
+          path: dist/*
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+      - run: cargo build --release --locked
+        env:
+          # No separate runtime has to be installed.
+          RUSTFLAGS: -C target-feature=+crt-static
+      - shell: pwsh
+        run: |
+          $folder = "paper-agent-${{ needs.version.outputs.version }}-windows-x86_64"
+          New-Item -ItemType Directory "dist/$folder" | Out-Null
+          Copy-Item target/release/paper-agent.exe "dist/$folder/Paper Agent.exe"
+          Copy-Item LICENSE, README.md "dist/$folder"
+          python scripts/licenses.py "dist/$folder/THIRD-PARTY-LICENSES.txt"
+          Compress-Archive "dist/$folder" "dist/$folder.zip"
+          Remove-Item -Recurse "dist/$folder"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*
+
+  macos:
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - run: rustup default stable
+      - run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p build
+          lipo -create -output build/paper-agent target/*-apple-darwin/release/paper-agent
+          bash scripts/package_macos.sh build/paper-agent "${{ needs.version.outputs.version }}" dist
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/*
+
+  publish:
+    needs: [version, firmware, linux, windows, macos]
+    # The previews may be missing, everything else has to be there.
+    if: ${{ !cancelled() && needs.firmware.result == 'success' && needs.linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Take the notes from CHANGELOG.md
+        run: |
+          (cd dist && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          awk -v v="${{ needs.version.outputs.version }}" '
+            index($0, "## [" v "]") == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          cat >> notes.md <<'EOF2'
+
+          ### 下载哪个
+
+          - **Debian、Ubuntu**：`.deb`（普通电脑选 `amd64`，树莓派等选 `arm64`）
+          - **其他 Linux**：`linux` 开头的 `.tar.gz`
+          - **Windows（预览版）**：`windows` 的 `.zip`
+          - **macOS（预览版）**：`macos` 的 `.zip`
+          - `paper-agent-papers3-*.bin`、`paper-agent-m5paper-*.bin` 是屏幕的固件，程序会自动下载，一般不用管
+          EOF2
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Paper Agent ${{ needs.version.outputs.version }}" \
+            --notes-file notes.md dist/*
