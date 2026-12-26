@@ -4,16 +4,20 @@
 //! steps. Slow work runs in tasks that report back through the same steps.
 
 pub mod agent;
+mod cards;
+mod choose;
 pub mod devices;
 pub mod music;
+mod notes;
 pub mod pages;
 pub mod shelves;
 pub mod tools;
 pub mod voice;
+mod wishes;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -47,15 +51,15 @@ use crate::util::{Fail, Res};
 use crate::weather::{self, places::Places};
 use devices::{RemoteState, SeenScreen};
 use music::Found;
-use pages::{Page, SHARED, View};
+use notes::Notes;
+use pages::{NOTE_AHEAD, Page, SHARED, View};
 use shelves::{Shelf, Stocks};
 use tools::ToolLog;
 use voice::Voice;
 
-pub use devices::ScreenInfo;
+pub use devices::{ScreenInfo, Standing};
 
-/// A picture makes the panel flash, so it follows the selection only after it
-/// has rested.
+/// A cover makes the panel flash, so it follows the song a little later.
 const COVER_DELAY: Duration = Duration::from_millis(400);
 const QUOTES_EVERY: Duration = Duration::from_secs(30);
 const HISTORY_EVERY: Duration = Duration::from_secs(120);
@@ -84,6 +88,7 @@ pub struct State {
     quote_error: String,
     histories: HashMap<String, History>,
     weathers: HashMap<String, weather::Entry>,
+    facts: HashMap<String, cards::Fact>,
     found: Arc<Vec<Found>>,
     /// The songs the list shows, once somebody chose any.
     shelf: Option<Shelf>,
@@ -99,10 +104,16 @@ pub struct State {
     searches: u64,
     overlay: Option<Overlay>,
     volume: Option<(Volume, Instant)>,
+    /// How loud the music was when somebody last asked or changed it.
+    loudness: Option<Volume>,
+    /// Music on a NOTE4 is silent until somebody changes its volume.
+    note_muted: bool,
     /// Where somebody goes in the song, shown for a moment like the volume.
     jump: Option<(Jump, Instant)>,
     screens: BTreeMap<String, SeenScreen>,
     remotes: HashMap<String, RemoteState>,
+    /// Why a NOTE4 is not connected, or empty; see `notes`.
+    notes: HashMap<String, &'static str>,
     voice: Voice,
     memory_epoch: u64,
     loaded: Loaded,
@@ -112,12 +123,52 @@ pub struct State {
     busy: HashSet<Ask>,
 }
 
+impl State {
+    fn new(config: Config, app: AppSettings, stocks: Stocks) -> Self {
+        Self {
+            views: HashMap::from([(SHARED.to_string(), View::new(SHARED))]),
+            quotes: config.quotes.iter().map(quotes::blank).collect(),
+            config: Arc::new(config),
+            app,
+            quote_error: String::new(),
+            histories: HashMap::new(),
+            weathers: HashMap::new(),
+            facts: HashMap::new(),
+            found: Arc::default(),
+            shelf: None,
+            stocks,
+            source: None,
+            switched: false,
+            list_message: String::new(),
+            search_message: String::new(),
+            search: None,
+            searches: 0,
+            overlay: None,
+            volume: None,
+            loudness: None,
+            note_muted: false,
+            jump: None,
+            screens: BTreeMap::new(),
+            remotes: HashMap::new(),
+            notes: HashMap::new(),
+            voice: Voice::default(),
+            memory_epoch: 0,
+            loaded: Loaded { status: "未获取".into(), ..Default::default() },
+            minute: -1,
+            asked: HashMap::new(),
+            busy: HashSet::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Ask {
     Quotes,
     Models,
     History(String),
     Weather(String),
+    /// The value of one of the user's own interfaces, by its identifier.
+    Fact(String),
 }
 
 pub struct Core {
@@ -146,11 +197,37 @@ pub struct Core {
     memory_turn: Turn<()>,
     viewers: AtomicUsize,
     remote_tasks: Mutex<HashMap<String, JoinHandle<()>>>,
+    notes: Notes,
+    /// Loudness of music on a NOTE4 in percent. It may change while it plays.
+    note_volume: Arc<AtomicU8>,
     web_action: Turn<()>,
 }
 
 /// Fields that decide which services are used, and so which keys are needed.
-const SERVICES: [&str; 6] = ["ai_provider", "asr_provider", "tts_provider", "online_", "muse_key", "voice_mode"];
+const SERVICES: [&str; 5] = ["ai_provider", "asr_provider", "tts_provider", "online_", "voice_mode"];
+
+/// The player tells the core about every change.
+fn make_player(
+    me: &Weak<Core>, paths: &Paths, config: &Config, app: &AppSettings, http: &Arc<Http>, audio: &Arc<Audio>,
+) -> Arc<Player> {
+    let on_change = me.clone();
+    let music = Arc::new(move || {
+        if let Some(core) = on_change.upgrade() {
+            core.music_changed();
+        }
+    });
+    let on_account = me.clone();
+    let account = Box::new(move || {
+        if let Some(core) = on_account.upgrade() {
+            core.touch();
+        }
+    });
+    let web = Arc::new(Web::new(paths.file("music-sites"), &app.speaker, account));
+    let library = Library::new(&config.music_dir, Some(paths.cache().join("library.json")));
+    let server = Server::new(paths.file(".music-server-key"));
+    let covers = paths.cache().join("covers");
+    Player::new(audio.clone(), http.clone(), library, web, server, &config.music_server, covers, &app.speaker, music)
+}
 
 impl Core {
     pub fn new(paths: Paths, http: Http, app: AppSettings, audio: Audio) -> Arc<Self> {
@@ -163,37 +240,7 @@ impl Core {
         forget_old_files(&cover_files);
         let mcp = Arc::new(mcp::Manager::new(http.clone(), &paths));
         Arc::new_cyclic(|me: &Weak<Self>| {
-            let music = {
-                let me = me.clone();
-                Arc::new(move || {
-                    if let Some(core) = me.upgrade() {
-                        core.music_changed();
-                    }
-                })
-            };
-            let account = {
-                let me = me.clone();
-                Box::new(move || {
-                    if let Some(core) = me.upgrade() {
-                        core.touch();
-                    }
-                })
-            };
-            let web = Arc::new(Web::new(paths.file("music-sites"), &app.speaker, account));
-            let library = Library::new(&config.music_dir, Some(paths.cache().join("library.json")));
-            let server = Server::new(paths.file(".music-server-key"));
-            let covers = cover_files.clone();
-            let player = Player::new(
-                audio.clone(),
-                http.clone(),
-                library,
-                web,
-                server,
-                &config.music_server,
-                covers,
-                &app.speaker,
-                music,
-            );
+            let player = make_player(me, &paths, &config, &app, &http, &audio);
             let core = Self {
                 me: me.clone(),
                 memory: Memory::new(paths.memory()),
@@ -210,45 +257,20 @@ impl Core {
                 tool_log: ToolLog::default(),
                 covers: Covers::default(),
                 cover_files,
-                state: Mutex::new(State {
-                    views: HashMap::from([(SHARED.to_string(), View::new(SHARED))]),
-                    config: Arc::new(config.clone()),
-                    app,
-                    quotes: Vec::new(),
-                    quote_error: String::new(),
-                    histories: HashMap::new(),
-                    weathers: HashMap::new(),
-                    found: Arc::default(),
-                    shelf: None,
-                    stocks,
-                    source: None,
-                    switched: false,
-                    list_message: String::new(),
-                    search_message: String::new(),
-                    search: None,
-                    searches: 0,
-                    overlay: None,
-                    volume: None,
-                    jump: None,
-                    screens: BTreeMap::new(),
-                    remotes: HashMap::new(),
-                    voice: Voice::default(),
-                    memory_epoch: 0,
-                    loaded: Loaded { status: "未获取".into(), ..Default::default() },
-                    minute: -1,
-                    asked: HashMap::new(),
-                    busy: HashSet::new(),
-                }),
+                state: Mutex::new(State::new(config.clone(), app, stocks)),
                 settings_turn: Mutex::new(()),
                 version: watch::Sender::new(0),
                 wake: Notify::new(),
                 memory_turn: Turn::new(()),
                 viewers: AtomicUsize::new(0),
                 remote_tasks: Mutex::default(),
+                notes: Notes::default(),
+                note_volume: Arc::default(),
                 web_action: Turn::new(()),
                 paths,
             };
             core.sync_views(&config);
+            core.sync_sound();
             core.refresh_secrets();
             core
         })
@@ -293,6 +315,7 @@ impl Core {
     /// Run the timer and the remotes until the program ends.
     pub async fn run(self: Arc<Self>) {
         self.sync_remotes();
+        self.sync_notes();
         self.spawn(|me| async move {
             me.player.rescan(Duration::ZERO).await;
             me.touch();
@@ -318,7 +341,8 @@ impl Core {
         let now = Instant::now();
         let clock = Clock::now();
         let viewers = self.viewers.load(Ordering::Relaxed) > 0;
-        let line = self.player.next_line_in();
+        let line = self.player.next_line_in(0.0);
+        let line_ahead = self.player.next_line_in(NOTE_AHEAD);
         let music = self.player.snapshot();
         let cover = self.playing_cover(&music);
         let mut next = Duration::from_secs(3600);
@@ -331,7 +355,6 @@ impl Core {
             left.is_zero()
         };
         let mut asks = Vec::new();
-        let mut rested = false;
         {
             let s = &mut *self.state.lock();
             if s.volume.is_some_and(|(_, until)| due(until)) {
@@ -343,23 +366,19 @@ impl Core {
                 changed = true;
             }
             for v in s.views.values_mut() {
-                if v.song_cover_due.is_some_and(&mut due) {
-                    v.song_cover_due = None;
-                    v.song_cover = v.song;
-                    (changed, rested) = (true, true);
-                }
                 if v.now_cover_due.is_some_and(&mut due) {
                     v.now_cover_due = None;
                     v.now_cover = cover.clone();
                     changed = true;
                 }
             }
-            changed |= Self::check_screens(&mut s.screens, &mut due);
+            changed |= Self::check_screens(&mut s.screens, &s.config, &mut due);
             // Nothing is fetched while nobody is looking.
             let mut shown: Vec<String> = Vec::new();
-            for (id, screen) in &s.screens {
-                let view = if s.views.contains_key(id) { id.as_str() } else { SHARED };
-                if screen.online && !shown.iter().any(|v| v == view) {
+            for screen in &s.config.screens {
+                let view = if s.views.contains_key(&screen.id) { screen.id.as_str() } else { SHARED };
+                let online = s.screens.get(&screen.id).is_some_and(|seen| seen.online);
+                if online && !shown.iter().any(|v| v == view) {
                     shown.push(view.to_string());
                 }
             }
@@ -371,13 +390,14 @@ impl Core {
                     s.minute = clock.minute;
                     changed = true;
                 }
-                let seconds = jiff::ZonedDateTime::now().second().clamp(0, 59) as u64;
+                let seconds = crate::localtime::now().second().clamp(0, 59) as u64;
                 due(now + Duration::from_millis((60 - seconds) * 1000 + 20));
                 changed |= s.rest(&shown, music.playing, &mut due);
-                let lyrics = |v: &View| v.page == Page::Music && (v.is_fixed() || s.overlay.is_none());
-                if let Some(line) = line.filter(|_| shown.iter().any(|v| lyrics(&s.views[v]))) {
-                    changed |= line.is_zero();
-                    due(now + line + Duration::from_millis(15));
+                if shown.iter().any(|name| s.seen(name).page == Page::Music && !s.talks_on(name)) {
+                    for line in line.into_iter().chain(line_ahead.filter(|_| s.config.has_note())) {
+                        changed |= line.is_zero();
+                        due(now + line + Duration::from_millis(15));
+                    }
                 }
                 for (ask, every) in s.wanted(&shown, viewers) {
                     let last = s.asked.get(&ask).copied();
@@ -389,9 +409,6 @@ impl Core {
         }
         for ask in asks {
             self.fetch(ask);
-        }
-        if rested {
-            self.fetch_list_cover();
         }
         if changed {
             self.touch();
@@ -427,6 +444,7 @@ impl Core {
                 }
                 Ask::History(symbol) => me.load_history(symbol).await,
                 Ask::Weather(city) => me.load_weather(city).await,
+                Ask::Fact(id) => me.load_fact(id).await,
             }
             me.state.lock().busy.remove(&ask);
             me.touch();
@@ -612,18 +630,26 @@ impl Core {
             }
             s.weathers.retain(|city, _| config.cities.contains(city));
             s.asked.retain(|ask, _| !matches!(ask, Ask::Weather(city) if !config.cities.contains(city)));
+            let more = !s.split_cards().1.is_empty();
             for v in s.views.values_mut() {
                 v.city = v.city.min(config.cities.len() - 1);
+                if !more {
+                    v.leave_more();
+                }
             }
         }
-        if old.screens != config.screens {
+        if old.screens != config.screens || old.main_screen != config.main_screen {
             self.sync_views(config);
+            self.sync_notes();
         }
         if old.remotes != config.remotes || old.find_remotes != config.find_remotes {
             self.sync_remotes();
         }
         if forget && self.memory.set_pending("", "auto").is_err() {
             warn!("清除待重试点歌失败。");
+        }
+        if old.screens != config.screens || old.music_screen != config.music_screen {
+            self.sync_sound();
         }
         if old.music_server != config.music_server {
             self.player.set_server(&config.music_server);
@@ -641,7 +667,7 @@ impl Core {
     pub fn set_app(&self, app: AppSettings) {
         let old = std::mem::replace(&mut self.state.lock().app, app.clone());
         if old.speaker != app.speaker {
-            self.player.set_speaker(&app.speaker);
+            self.sync_sound();
         }
         self.touch();
     }
@@ -692,6 +718,7 @@ impl Core {
             ("quote_error", json!(s.quote_error)),
             ("weather", Value::Object(weather)),
             ("music", json!(music)),
+            ("loudness", json!(s.loudness)),
             (
                 "music_search",
                 json!({
@@ -701,6 +728,8 @@ impl Core {
             ("music_shelf", json!(s.shelf(&tracks).key())),
             ("music_shelves", s.shelves_state()),
             ("library", library),
+            ("places", s.places_state()),
+            ("facts", s.facts_state()),
             ("music_accounts", Value::Object(accounts)),
             ("music_server_ready", json!(server_ready)),
             ("model_memory", json!(s.loaded)),
@@ -708,6 +737,7 @@ impl Core {
             ("talk", json!(s.overlay)),
             ("audio_chat_models", json!(MIMO_AUDIO_MODELS)),
             ("screens", Self::screens_state(s)),
+            ("waiting", Self::waiting_state(s)),
             ("remotes", Self::remotes_state(s)),
             ("app", json!(s.app)),
         ];
@@ -733,6 +763,7 @@ impl Core {
         for (_, task) in self.remote_tasks.lock().drain() {
             task.abort();
         }
+        self.close_notes().await;
         self.player.close().await;
     }
 }
@@ -778,7 +809,8 @@ impl State {
         let cards: Vec<&str> = self.config.home.iter().map(|t| t.kind.as_str()).collect();
         let (mut quotes, mut weather) = (viewers, viewers);
         let mut cities: Vec<usize> = Vec::new();
-        let mut want = Vec::new();
+        let views = shown.iter().filter_map(|name| self.views.get(name));
+        let mut want: Vec<(Ask, Duration)> = self.wanted_facts(views, viewers).collect();
         for v in shown.iter().filter_map(|name| self.views.get(name)) {
             let needs = v.needs(&cards);
             quotes |= needs.0;

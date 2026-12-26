@@ -102,7 +102,7 @@ impl Own {
     }
 
     fn quote(&self, price: f64, change: Option<f64>) -> Quote {
-        let at = jiff::ZonedDateTime::now().strftime("%m-%d %H:%M").to_string();
+        let at = crate::localtime::now().strftime("%m-%d %H:%M").to_string();
         let value = json!({"symbol": self.id(), "name": self.query.name, "price": price, "change_percent": change,
             "currency": self.unit, "unit": "", "updated_at": at, "source": "自定义"});
         value.as_object().cloned().unwrap_or_default()

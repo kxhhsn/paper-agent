@@ -51,23 +51,25 @@ pub async fn socket(
     if !own {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let local = peer.ip().to_canonical().is_loopback();
-    upgrade.max_message_size(4096).on_upgrade(move |socket| serve(app, socket, local))
+    let headers = headers.clone();
+    upgrade.max_message_size(4096).on_upgrade(async move |socket| {
+        serve(&app, socket, || super::may_enter(&app, peer, &headers)).await;
+    })
 }
 
-async fn serve(app: Arc<App>, mut socket: WebSocket, local: bool) {
+async fn serve(app: &Arc<App>, mut socket: WebSocket, may_enter: impl Fn() -> bool) {
     let _viewer = app.core.viewer();
     let mut versions = app.core.versions();
     let mut known: HashMap<&'static str, String> = HashMap::new();
     loop {
         versions.borrow_and_update();
-        // The user may have closed the page to other devices meanwhile.
-        let settings = app.core.app();
-        if !local && !(settings.lan && settings.web_control) {
+        // The page may have been closed to other devices meanwhile, or the
+        // password changed.
+        if !may_enter() {
             return;
         }
         let changed: Parts =
-            parts(&app).await.into_iter().filter(|(name, value)| known.get(name) != Some(value)).collect();
+            parts(app).await.into_iter().filter(|(name, value)| known.get(name) != Some(value)).collect();
         if !changed.is_empty() {
             let message = object(&changed);
             known.extend(changed);

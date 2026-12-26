@@ -31,9 +31,6 @@ impl Paths {
     pub fn online_keys(&self) -> PathBuf {
         self.file(".online-ai-key")
     }
-    pub fn muse_key(&self) -> PathBuf {
-        self.file(".muse-model-key")
-    }
     /// Keys of the services for weather and prices.
     pub fn source_keys(&self) -> PathBuf {
         self.file(".data-source-keys.json")
@@ -46,6 +43,10 @@ impl Paths {
     }
     pub fn mcp_servers(&self) -> PathBuf {
         self.file(".mcp-servers.json")
+    }
+    /// The password of the control page.
+    pub fn login(&self) -> PathBuf {
+        self.file(".web-login.json")
     }
     /// Files that can be fetched again, such as covers.
     pub fn cache(&self) -> PathBuf {
@@ -91,20 +92,24 @@ pub fn expand(path: &str) -> PathBuf {
 
 /// The desktop's music folder, falling back to `~/Music`.
 pub fn default_music_dir() -> PathBuf {
-    #[cfg(target_os = "linux")]
-    {
+    own_folder("XDG_MUSIC_DIR=", "Music")
+}
+
+/// Where browsers put what they download.
+pub fn downloads() -> PathBuf {
+    own_folder("XDG_DOWNLOAD_DIR=", "Downloads")
+}
+
+/// A folder of the user, which has another name in every language on Linux.
+fn own_folder(name: &str, usual: &str) -> PathBuf {
+    let named = || {
         let config = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
-        if let Ok(text) = std::fs::read_to_string(config.join("user-dirs.dirs")) {
-            for line in text.lines() {
-                if let Some(value) = line.trim().strip_prefix("XDG_MUSIC_DIR=") {
-                    let value = value.trim_matches('"').replace("$HOME", &home().to_string_lossy());
-                    let path = PathBuf::from(value);
-                    if path.is_absolute() && path != home() {
-                        return path;
-                    }
-                }
-            }
-        }
-    }
-    home().join("Music")
+        let text = std::fs::read_to_string(config.join("user-dirs.dirs")).ok()?;
+        let value = text.lines().find_map(|line| line.trim().strip_prefix(name))?;
+        let path = PathBuf::from(value.trim_matches('"').replace("$HOME", &home().to_string_lossy()));
+        // The home folder itself stands for “none”.
+        (path.is_absolute() && path != home()).then_some(path)
+    };
+    let found = if cfg!(target_os = "linux") { named() } else { None };
+    found.unwrap_or_else(|| home().join(usual))
 }

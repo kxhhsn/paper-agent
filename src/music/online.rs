@@ -81,6 +81,8 @@ pub struct OnlineTrack {
     pub locator: String,
     pub length: u32,
     pub artwork: String,
+    /// Only members of the service hear all of it.
+    pub members: bool,
 }
 
 impl OnlineTrack {
@@ -93,6 +95,7 @@ impl OnlineTrack {
             locator: locator.into(),
             length: 0,
             artwork: String::new(),
+            members: false,
         }
     }
 

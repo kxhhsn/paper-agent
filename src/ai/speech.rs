@@ -13,7 +13,7 @@ use tokio::time::timeout;
 
 use super::{Ai, Loudness, raise, wav};
 use crate::audio::convert::Converter;
-use crate::audio::{Audio, Output, Spec, Use, float_bytes};
+use crate::audio::{Audio, Output, Place, Spec, Use, float_bytes};
 use crate::config::{Config, Role};
 use crate::util::{Fail, Res, service};
 
@@ -90,7 +90,7 @@ pub struct Speaking<'a> {
     ai: &'a Ai,
     audio: &'a Audio,
     config: &'a Config,
-    speaker: String,
+    place: Place,
     output: Mutex<Option<Arc<Output>>>,
     /// Samples handed to the speaker so far, and when the first ones were.
     queued: AtomicU64,
@@ -98,9 +98,9 @@ pub struct Speaking<'a> {
 }
 
 impl<'a> Speaking<'a> {
-    pub fn new(ai: &'a Ai, audio: &'a Audio, config: &'a Config, speaker: &str) -> Self {
+    pub fn new(ai: &'a Ai, audio: &'a Audio, config: &'a Config, place: Place) -> Self {
         let (output, queued) = (Mutex::new(None), AtomicU64::new(0));
-        Self { ai, audio, config, speaker: speaker.to_string(), output, queued, began: OnceLock::new() }
+        Self { ai, audio, config, place, output, queued, began: OnceLock::new() }
     }
 
     /// When the first sound was ready.
@@ -350,7 +350,7 @@ impl Speaking<'_> {
                     Some(output) if output.spec() == spec => output,
                     Some(_) => return service("语音合成的音频格式前后不一致。"),
                     None => {
-                        let output = Arc::new(self.audio.open(spec, &self.speaker, Use::Speech).await?);
+                        let output = Arc::new(self.audio.open_at(spec, &self.place, Use::Speech).await?);
                         *self.output.lock() = Some(output.clone());
                         output
                     }

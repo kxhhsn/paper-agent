@@ -53,7 +53,7 @@ mod system {
     fn entry(arguments: &str) -> Option<String> {
         let program = program()?;
         Some(format!(
-            "[Desktop Entry]\nType=Application\nName=Paper Agent\nComment=PaperS3 桌面看板与语音助手\n\
+            "[Desktop Entry]\nType=Application\nName=Paper Agent\nComment=墨水屏桌面看板与语音助手\n\
              Exec={}{arguments}\nIcon=paper-agent\nTerminal=false\nCategories=Utility;\nStartupNotify=true\n\
              StartupWMClass=paper-agent\nX-GNOME-UsesNotifications=true\n",
             quoted(program.to_str()?)

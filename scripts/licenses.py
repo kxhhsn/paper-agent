@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Collect the licences of all libraries that end up in the program.
 
-    python scripts/licenses.py THIRD-PARTY-LICENSES.txt
+    python scripts/licenses.py THIRD-PARTY-LICENSES.txt [target]
 """
 from __future__ import annotations
 
@@ -14,13 +14,14 @@ NAMES = ('license', 'licence', 'copying', 'copyright', 'notice', 'unlicense')
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3):
         print(__doc__.strip(), file=sys.stderr)
         return 2
     root = Path(__file__).resolve().parent.parent
     about = subprocess.run(['rustc', '-vV'], check=True, capture_output=True, text=True).stdout
     host = next(line.split()[1] for line in about.splitlines() if line.startswith('host:'))
-    answer = subprocess.run(['cargo', 'metadata', '--format-version', '1', '--locked', '--filter-platform', host],
+    target = sys.argv[2] if len(sys.argv) == 3 else host
+    answer = subprocess.run(['cargo', 'metadata', '--format-version', '1', '--locked', '--filter-platform', target],
                             cwd=root, check=True, capture_output=True)
     data = json.loads(answer.stdout)
     own = data['resolve']['root']

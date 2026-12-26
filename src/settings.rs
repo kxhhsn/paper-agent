@@ -6,14 +6,12 @@ use log::warn;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::localtime;
 use crate::paths::Paths;
+use crate::releases::MIRROR;
 use crate::util::{self, Fail, Res, input};
 
 pub const DEFAULT_PORT: u16 = 8765;
-
-/// GitHub repository that publishes firmware and application releases. The
-/// build sets it from the repository it runs in, see `build.rs`.
-pub const REPOSITORY: &str = env!("PAPER_AGENT_REPOSITORY");
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,12 +25,18 @@ pub struct AppSettings {
     pub allowed_hosts: Vec<String>,
     /// Audio output, empty for the system default.
     pub speaker: String,
-    /// Where firmware is downloaded from, as `owner/name`.
-    pub firmware_repo: String,
+    /// Passes on what is downloaded from GitHub; empty for the direct way.
+    pub mirror: String,
     /// The first steps are not shown any more.
     pub guide_hidden: bool,
     /// Tells this computer from others in the network that run the program.
     pub id: String,
+    /// The user's time zone, empty for that of the computer.
+    pub time_zone: String,
+    /// The program was started for a computer without a desktop. This is not
+    /// a choice: the page can only be reached through the network then, and
+    /// always asks for a password.
+    pub server: bool,
 }
 
 impl Default for AppSettings {
@@ -43,15 +47,17 @@ impl Default for AppSettings {
             web_control: false,
             allowed_hosts: Vec::new(),
             speaker: String::new(),
-            firmware_repo: String::new(),
+            mirror: MIRROR.into(),
             guide_hidden: false,
             id: String::new(),
+            time_zone: String::new(),
+            server: false,
         }
     }
 }
 
 impl AppSettings {
-    pub fn load(paths: &Paths) -> Self {
+    pub fn load(paths: &Paths, server: bool) -> Self {
         let saved = match fs::read(paths.app_settings()) {
             Ok(raw) => serde_json::from_slice::<Value>(&raw).ok().map(|v| Self::merge(Self::default(), &v)),
             Err(_) => None,
@@ -64,11 +70,18 @@ impl AppSettings {
             }
             None => Self::default(),
         };
+        settings.server = server;
+        settings.open_for_a_server();
         if settings.id.is_empty() {
             settings.id = util::random_hex(8);
             let _ = settings.save(paths);
         }
         settings
+    }
+
+    fn open_for_a_server(&mut self) {
+        self.lan |= self.server;
+        self.web_control |= self.server;
     }
 
     /// Apply a partial change from the settings page.
@@ -99,27 +112,23 @@ impl AppSettings {
                     Some(name) if name.len() <= 300 && util::printable(name) => self.speaker = name.into(),
                     _ => return input("音箱名称无效。"),
                 },
-                "firmware_repo" => match value.as_str().map(str::trim) {
-                    Some("") => self.firmware_repo.clear(),
-                    Some(text) => match repository(text) {
-                        Some(name) => self.firmware_repo = name,
-                        None => return input("请填写 GitHub 仓库，例如 用户名/paper-agent。"),
-                    },
-                    None => return input("请填写 GitHub 仓库，例如 用户名/paper-agent。"),
+                "time_zone" => match value.as_str() {
+                    Some(name) if name.is_empty() || localtime::known(name).is_some() => self.time_zone = name.into(),
+                    _ => return input("没有这个时区，请从列表中选择。"),
+                },
+                "mirror" => match value.as_str().and_then(mirror) {
+                    Some(address) => self.mirror = address,
+                    None => return input("镜像地址无效，须以 https:// 开头，例如 https://github.662002.xyz。"),
                 },
                 _ => {}
             }
         }
+        self.open_for_a_server();
         Ok(self)
     }
 
     pub fn save(&self, paths: &Paths) -> Res<()> {
         util::write_json(&paths.app_settings(), self).map_err(|_| Fail::Io("无法保存应用设置。".into()))
-    }
-
-    /// Repository to look for releases in, or `None` before the project is published.
-    pub fn repository(&self) -> Option<String> {
-        repository(if self.firmware_repo.is_empty() { REPOSITORY } else { &self.firmware_repo })
     }
 }
 
@@ -140,20 +149,17 @@ fn host_name(text: &str) -> Option<String> {
     ok.then_some(name)
 }
 
-/// Accept `owner/name` or a pasted GitHub address.
-fn repository(text: &str) -> Option<String> {
-    let text = text.trim().trim_end_matches('/').trim_end_matches(".git");
-    let text = ["https://github.com/", "http://github.com/", "github.com/", "git@github.com:"]
-        .iter()
-        .find_map(|p| text.strip_prefix(p))
-        .unwrap_or(text);
-    let (owner, name) = text.split_once('/')?;
-    let valid = |part: &str, max: usize| {
-        (1..=max).contains(&part.len())
-            && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            && !part.starts_with('.')
-    };
-    (valid(owner, 39) && valid(name, 100)).then(|| format!("{owner}/{name}"))
+/// The address of a mirror without the slash at its end; empty for none.
+fn mirror(text: &str) -> Option<String> {
+    let text = text.trim().trim_end_matches('/');
+    if text.is_empty() {
+        return Some(String::new());
+    }
+    let address = if text.contains("://") { text.to_string() } else { format!("https://{text}") };
+    let rest = address.strip_prefix("https://")?;
+    let host = rest.split(['/', ':']).next().and_then(host_name).filter(|host| host.contains('.'));
+    let plain = address.len() <= 200 && address.bytes().all(|b| b.is_ascii_graphic()) && !address.contains(['?', '#']);
+    host.filter(|_| plain).map(|_| address)
 }
 
 #[cfg(test)]
@@ -166,19 +172,22 @@ mod tests {
         let base = AppSettings::default();
         let s = base.clone().merge(&json!({"lan": true, "allowed_hosts": ["Paper.local"]})).unwrap();
         assert!(s.lan && !s.web_control && s.allowed_hosts == ["paper.local"]);
-        for bad in [json!({"port": 80}), json!({"allowed_hosts": ["a b"]}), json!({"firmware_repo": "nope"}), json!([])]
+        for bad in [json!({"port": 80}), json!({"allowed_hosts": ["a b"]}), json!({"mirror": "http://a.b"}), json!([])]
         {
             assert!(base.clone().merge(&bad).is_err(), "{bad}");
         }
     }
 
     #[test]
-    fn repositories() {
-        for text in ["me/paper-agent", "https://github.com/me/paper-agent.git", "github.com/me/paper-agent/"] {
-            assert_eq!(repository(text).as_deref(), Some("me/paper-agent"));
+    fn mirrors() {
+        assert_eq!(AppSettings::default().mirror, "https://github.662002.xyz");
+        for text in ["https://ghproxy.example.com/", " ghproxy.example.com ", "https://ghproxy.example.com"] {
+            assert_eq!(mirror(text).as_deref(), Some("https://ghproxy.example.com"));
         }
-        for text in ["", "OWNER", "a/b/c", "../x", "me/ x"] {
-            assert_eq!(repository(text), None, "{text}");
+        assert_eq!(mirror("https://a.example/gh/").as_deref(), Some("https://a.example/gh"));
+        assert_eq!(mirror("  ").as_deref(), Some(""));
+        for text in ["http://a.example", "https://", "https://a b.example", "localhost", "https://a.example/?x=1"] {
+            assert_eq!(mirror(text), None, "{text}");
         }
     }
 }

@@ -3,6 +3,7 @@
 pub mod places;
 pub mod services;
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -141,28 +142,27 @@ impl Report {
     }
 }
 
-/// The weather page for one city.
-pub fn scene(city: &str, several: bool, entry: Option<&Entry>) -> scene::Weather {
-    let entry = entry.cloned().unwrap_or_default();
+/// The weather page for one of the cities.
+pub fn scene(cities: &[String], index: usize, known: &HashMap<String, Entry>) -> scene::Weather {
+    let entry = known.get(&cities[index]).cloned().unwrap_or_default();
     let data = entry.data.as_ref();
     let clock = data.and_then(|d| d.updated_at.split_whitespace().last()).unwrap_or("");
-    let status = if clock.is_empty() {
-        if entry.loading { "正在获取".to_string() } else { "暂无天气数据".to_string() }
-    } else if !entry.error.is_empty() {
-        format!("上次观测 {clock}")
-    } else if data.is_some_and(|d| unix_now() - d.observed_at as f64 > 1800.0) {
-        format!("观测 {clock} · 较早")
-    } else {
-        format!("观测 {clock}")
+    let old = !entry.error.is_empty() || data.is_some_and(|d| unix_now() - d.observed_at as f64 > 1800.0);
+    let status = match clock {
+        "" if entry.loading => "正在获取".to_string(),
+        "" => "暂无天气数据".to_string(),
+        _ if old => format!("上次更新 {clock}"),
+        _ => format!("{clock} 更新"),
     };
-    let today = data.and_then(|d| d.coming().first());
+    let mut days = coming(data);
+    let today = (!days.is_empty()).then(|| days.remove(0));
     scene::Weather {
-        city: city.to_string(),
-        several,
+        city: cities[index].clone(),
+        beside: scene::beside(cities, index),
         status,
         temp: data.map(|d| d.temp_c),
-        high: today.and_then(|d| d.high),
-        low: today.and_then(|d| d.low),
+        high: today.as_ref().and_then(|d| d.high),
+        low: today.as_ref().and_then(|d| d.low),
         label: match data {
             Some(d) => d.condition.to_string(),
             None if entry.loading => "正在获取天气".into(),
@@ -173,14 +173,21 @@ pub fn scene(city: &str, several: bool, entry: Option<&Entry>) -> scene::Weather
         feels: data.map(|d| d.feelslike_c),
         humidity: data.map(|d| d.humidity_pct),
         wind: data.map(|d| d.wind_kph),
+        rain: today.as_ref().and_then(|d| d.rain),
+        coming: days,
     }
 }
 
 /// The page with the coming days.
-pub fn forecast(city: &str, several: bool, entry: Option<&Entry>) -> scene::Forecast {
-    let data = entry.and_then(|e| e.data.as_ref());
-    let days = data.map(Report::coming).unwrap_or_default();
-    let days = days.iter().take(5).enumerate().map(|(i, day)| scene::ForecastDay {
+pub fn forecast(cities: &[String], index: usize, known: &HashMap<String, Entry>) -> scene::Forecast {
+    let data = known.get(&cities[index]).and_then(|e| e.data.as_ref());
+    scene::Forecast { city: cities[index].clone(), beside: scene::beside(cities, index), days: coming(data) }
+}
+
+/// Today and the next four days.
+fn coming(data: Option<&Report>) -> Vec<scene::ForecastDay> {
+    let days = data.map(Report::coming).unwrap_or_default().iter().take(5).enumerate();
+    let day = |(i, day): (usize, &Day)| scene::ForecastDay {
         name: day_name(i, &day.date),
         date: day.date.get(5..).unwrap_or("").replace('-', "/"),
         label: day.condition.to_string(),
@@ -188,8 +195,8 @@ pub fn forecast(city: &str, several: bool, entry: Option<&Entry>) -> scene::Fore
         high: day.high,
         low: day.low,
         rain: day.rain,
-    });
-    scene::Forecast { city: city.to_string(), several, days: days.collect() }
+    };
+    days.map(day).collect()
 }
 
 fn weekday(date: &str) -> Option<usize> {
@@ -381,9 +388,13 @@ mod tests {
         let today = jiff::Timestamp::now().to_zoned_datetime(TimeZone::get("Asia/Shanghai").unwrap()).date();
         let r = report(today.yesterday().unwrap());
         assert_eq!(r.coming()[0].condition, "阴");
-        let entry = Entry { data: Some(r), ..Default::default() };
-        assert_eq!(scene("昆山", false, Some(&entry)).high, Some(8.0));
-        let days = forecast("昆山", false, Some(&entry)).days;
+        let known = HashMap::from([("昆山".into(), Entry { data: Some(r), ..Default::default() })]);
+        let cities = ["上海", "昆山", "北京"].map(String::from);
+        let page = scene(&cities, 1, &known);
+        assert_eq!((page.high, page.coming[0].name.as_str()), (Some(8.0), "明天"));
+        assert_eq!(page.beside, Some(("上海".into(), "北京".into())));
+        assert_eq!(scene(&cities[..1], 0, &known).beside, None);
+        let days = forecast(&cities, 1, &known).days;
         assert_eq!((days.len(), days[0].name.as_str(), days[2].name.as_str()), (5, "今天", "后天"));
         assert!(days[3].name.starts_with('周') && days[0].date.len() == 5);
     }

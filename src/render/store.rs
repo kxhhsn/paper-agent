@@ -13,6 +13,7 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use parking_lot::Mutex;
 
+use super::Panel;
 use super::canvas::Gray;
 use super::pages::{H_PX, Renderer, W};
 use super::scene::Frame;
@@ -84,9 +85,10 @@ impl Frames {
         if let Some(shown) = views.get(name) {
             return shown.clone();
         }
+        let (w, h) = Panel::default().size();
         let blank = Shown {
             frame: None,
-            image: Gray::new(W, H_PX, 255),
+            image: Gray::new(w, h, 255),
             version: self.version.load(Ordering::Relaxed),
             packed: None,
             png: None,
@@ -156,8 +158,17 @@ impl Frames {
     pub fn png(&self, view: &str) -> (u64, Bytes) {
         let shown = self.view(view);
         let shown = &mut *shown.lock();
-        let body = shown.png.get_or_insert_with(|| png(&pack4(&shown.image.px)).into());
+        let body = shown.png.get_or_insert_with(|| png(&shown.image).into());
         (shown.version, body.clone())
+    }
+
+    /// The picture of a view without shades, and its version: one bit per
+    /// pixel, left pixel first, 1 is black.
+    pub fn dots(&self, view: &str) -> (u64, Vec<u8>) {
+        let shown = self.view(view);
+        let shown = shown.lock();
+        let runs = shown.image.px.as_chunks::<8>().0.iter();
+        (shown.version, runs.map(|run| run.iter().fold(0, |byte, &v| byte << 1 | (v < 128) as u8)).collect())
     }
 }
 
@@ -228,28 +239,36 @@ fn deflate(data: &[u8]) -> Vec<u8> {
     encoder.finish().expect("writing to memory")
 }
 
-fn png(packed: &[u8]) -> Vec<u8> {
+fn png(image: &Gray) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 * 1024);
-    let mut encoder = png::Encoder::new(&mut out, W as u32, H_PX as u32);
+    let mut encoder = png::Encoder::new(&mut out, image.w as u32, image.h as u32);
     encoder.set_color(png::ColorType::Grayscale);
     encoder.set_depth(png::BitDepth::Four);
     encoder.set_compression(png::Compression::Fast);
     encoder.set_filter(png::Filter::NoFilter);
-    let written = encoder.write_header().and_then(|mut w| w.write_image_data(packed));
+    let written = encoder.write_header().and_then(|mut w| w.write_image_data(&pack4(&image.px)));
     written.expect("writing to memory");
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::scene::{Clock, Cover, Keys, Music, Scene, Talk, Volume};
+    use super::super::scene::{Clock, Cover, Music, Scene, Talk, Volume};
     use super::*;
     use std::io::Read;
 
     fn frame(text: &str, minute: i8) -> Frame {
         let clock = Clock { month: 1, day: 2, weekday: 3, hour: 4, minute };
         let talk = Talk { title: "正在听", user: text.into(), reply: String::new() };
-        Frame { clock, scene: Scene::Talk(talk), volume: None, jump: None, keys: Keys::default(), battery: None }
+        Frame {
+            panel: Default::default(),
+            clock,
+            scene: Scene::Talk(talk),
+            volume: None,
+            jump: None,
+            menu: String::new(),
+            battery: None,
+        }
     }
 
     #[test]

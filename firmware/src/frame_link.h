@@ -89,6 +89,12 @@ class Answer {
   size_t length() const { return length_; }
   // What the computer calls itself.
   const char *agent() const { return agent_; }
+  // The time on its wall in seconds, or 0.
+  int64_t clock() const { return clock_; }
+  // Why there are no pictures: the user has to add this screen first, or has
+  // removed it.
+  bool waiting() const { return status_ == 403 && !strcmp(standing_, "waiting"); }
+  bool refused() const { return status_ == 410 && !strcmp(standing_, "refused"); }
 
  private:
   enum State { Head, Body, Complete, Broken };
@@ -122,6 +128,10 @@ class Answer {
       idle_ = strtol(text, nullptr, 10);
     } else if (const char *text = value("X-Agent-Id")) {
       snprintf(agent_, sizeof(agent_), "%s", text);
+    } else if (const char *text = value("X-Clock")) {
+      clock_ = strtoll(text, nullptr, 10);
+    } else if (const char *text = value("X-Screen")) {
+      snprintf(standing_, sizeof(standing_), "%s", text);
     } else if (const char *text = value("Connection")) {
       if (strncasecmp(text, "close", 5) == 0) open_ = false;
     } else if (!line_[0]) {
@@ -142,10 +152,11 @@ class Answer {
 
   size_t length_ = 0, received_ = 0, fill_ = 0;
   char line_[128];
-  char agent_[17] = "";
+  char agent_[17] = "", standing_[12] = "";
   State state_ = Head;
   int status_ = 0;
   long version_ = -1, base_ = -1, idle_ = -1;
+  int64_t clock_ = 0;
   bool open_ = false, sized_ = false;
 };
 

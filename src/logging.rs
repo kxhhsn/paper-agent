@@ -31,7 +31,7 @@ impl Log for Logger {
             Level::Info => "信息",
             Level::Debug | Level::Trace => "调试",
         };
-        let line = format!("{} [{mark}] {}", jiff::ZonedDateTime::now().strftime("%m-%d %H:%M:%S"), record.args());
+        let line = format!("{} [{mark}] {}", crate::localtime::now().strftime("%m-%d %H:%M:%S"), record.args());
         let _ = writeln!(std::io::stderr(), "{line}");
         if record.level() <= Level::Info {
             let mut lines = self.lines.lock();

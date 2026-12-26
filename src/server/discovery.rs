@@ -9,9 +9,12 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use log::{debug, info};
 use tokio::net::UdpSocket;
 
+use crate::util::wall_clock;
+
 const QUESTION: &[u8] = b"paper-agent?";
 
-/// Answer questions on the UDP port with the same number as the service.
+/// Answer questions on the UDP port with the same number as the service, with
+/// the time for a clock that has none.
 pub async fn answer(port: u16, id: String) {
     let socket = match UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).await {
         Ok(socket) => socket,
@@ -22,7 +25,8 @@ pub async fn answer(port: u16, id: String) {
         match socket.recv_from(&mut buffer).await {
             Ok((size, from)) if &buffer[..size] == QUESTION && is_near(from.ip()) => {
                 info!("告诉 {} 这台电脑的地址", from.ip());
-                let _ = socket.send_to(format!("paper-agent {port} {id}").as_bytes(), from).await;
+                let answer = format!("paper-agent {port} {id} {}", wall_clock());
+                let _ = socket.send_to(answer.as_bytes(), from).await;
             }
             Ok(_) => {}
             // For example an answer that could not be delivered.
@@ -53,7 +57,9 @@ mod tests {
         panel.send_to(b"hello?", ("127.0.0.1", port)).await.unwrap();
         panel.send_to(QUESTION, ("127.0.0.1", port)).await.unwrap();
         let (size, _) = panel.recv_from(&mut buffer).await.unwrap();
-        assert_eq!(&buffer[..size], format!("paper-agent {port} 0123456789abcdef").as_bytes());
+        let answer = String::from_utf8_lossy(&buffer[..size]).into_owned();
+        let clock = answer.strip_prefix(&format!("paper-agent {port} 0123456789abcdef ")).unwrap();
+        assert!((clock.parse::<i64>().unwrap() - wall_clock()).abs() <= 2);
         task.abort();
         assert!(!is_near("8.8.8.8".parse().unwrap()) && is_near("192.168.3.4".parse().unwrap()));
     }

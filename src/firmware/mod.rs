@@ -2,7 +2,6 @@
 
 mod device;
 mod image;
-pub mod releases;
 mod setup;
 
 use std::sync::Arc;
@@ -17,10 +16,10 @@ use tokio::task::spawn_blocking;
 
 pub use device::{Device, Step, flash, list};
 pub use image::{Board, Image};
-use releases::Release;
 pub use setup::Info;
 
 use crate::http::Http;
+use crate::releases::{self, Release};
 use crate::util::{Fail, Res, input, service};
 
 const RELEASES_KEPT: Duration = Duration::from_secs(600);
@@ -60,7 +59,7 @@ pub struct Firmware {
     job: Mutex<Job>,
     /// A file the user picked instead of a release.
     file: Mutex<Option<Arc<Image>>>,
-    known: Turn<Option<(Instant, String, Vec<Release>)>>,
+    known: Turn<Option<(Instant, Vec<Release>)>>,
     /// Only one program may use the cable at a time.
     cable: Turn<()>,
     changed: Box<dyn Fn() + Send + Sync>,
@@ -96,17 +95,16 @@ impl Firmware {
         Ok(self.file())
     }
 
-    pub async fn releases(&self, repository: &str, refresh: bool) -> Res<Vec<Release>> {
+    pub async fn releases(&self, mirror: &str, refresh: bool) -> Res<Vec<Release>> {
         let mut known = self.known.lock().await;
-        if let Some((at, name, list)) = &*known
+        if let Some((at, list)) = &*known
             && !refresh
-            && name == repository
             && at.elapsed() < RELEASES_KEPT
         {
             return Ok(list.clone());
         }
-        let list = releases::list(&self.http, repository).await?;
-        *known = Some((Instant::now(), repository.to_string(), list.clone()));
+        let list = releases::list(&self.http, mirror).await?;
+        *known = Some((Instant::now(), list.clone()));
         Ok(list)
     }
 
@@ -123,7 +121,7 @@ impl Firmware {
     }
 
     /// Install a release or the accepted file in the background.
-    pub fn install(self: &Arc<Self>, repository: Option<String>, data: &Value) -> Res<()> {
+    pub fn install(self: &Arc<Self>, mirror: String, data: &Value) -> Res<()> {
         let port = data["port"].as_str().unwrap_or("").to_string();
         let known = list().into_iter().find(|d| d.port == port);
         // A pretended device for tests has a terminal instead of a USB port.
@@ -157,7 +155,7 @@ impl Firmware {
         (self.changed)();
         let me = self.clone();
         tokio::spawn(async move {
-            let result = me.run(repository, version, file, port, board, forget).await;
+            let result = me.run(&mirror, version, file, port, board, forget).await;
             me.update(|job| match result {
                 Ok((restarted, device)) => {
                     (job.phase, job.percent, job.device) = (Phase::Done, 100, device);
@@ -175,13 +173,13 @@ impl Firmware {
     }
 
     async fn run(
-        self: &Arc<Self>, repository: Option<String>, version: String, file: Option<Arc<Image>>, port: String,
-        board: Board, forget: bool,
+        self: &Arc<Self>, mirror: &str, version: String, file: Option<Arc<Image>>, port: String, board: Board,
+        forget: bool,
     ) -> Res<(bool, Option<Info>)> {
         let image = if version.is_empty() {
             file.ok_or_else(|| Fail::Input("请先选择固件文件。".into()))?
         } else {
-            Arc::new(self.fetch(repository, &version, board).await?)
+            Arc::new(self.fetch(mirror, &version, board).await?)
         };
         let _cable = self.cable.lock().await;
         self.update(|job| {
@@ -222,13 +220,12 @@ impl Firmware {
         Ok((restarted, None))
     }
 
-    async fn fetch(&self, repository: Option<String>, version: &str, board: Board) -> Res<Image> {
-        let repository = repository.ok_or_else(|| Fail::Input("请先填写发布固件的 GitHub 仓库。".into()))?;
-        let list = self.releases(&repository, false).await?;
+    async fn fetch(&self, mirror: &str, version: &str, board: Board) -> Res<Image> {
+        let list = self.releases(mirror, false).await?;
         let release = list.iter().find(|r| r.version == version);
         let file = release.and_then(|r| r.firmware.get(board.id()));
         let file = file.ok_or_else(|| Fail::Service(format!("这个版本没有附带 {} 的固件。", board.name())))?;
-        let data = releases::download(&self.http, file, |share| {
+        let data = releases::download(&self.http, mirror, file, |share| {
             self.update(|job| job.percent = (share.min(1.0) * 100.0) as u8);
         });
         let image = Image::parse(data.await?)?;
@@ -248,10 +245,7 @@ impl Firmware {
             Ok(match operation.as_str() {
                 "info" => json!({"device": setup::info(&port)?}),
                 "scan" => json!({"networks": setup::scan(&port)?}),
-                "save" => {
-                    setup::save(&port, &ssid, &password, &server)?;
-                    json!({"ok": true})
-                }
+                "save" => json!({"id": setup::save(&port, &ssid, &password, &server)?}),
                 _ => return input("Wi-Fi 设置请求无效。"),
             })
         };

@@ -17,16 +17,20 @@ use paper_agent::firmware::{self, Image, Step};
 use paper_agent::http::Http;
 use paper_agent::logging;
 use paper_agent::paths::Paths;
+use paper_agent::server::login::Login;
 
 const HELP: &str = "\
 Paper Agent —— 墨水屏看板与语音助手
 
 用法：paper-agent [选项]
       paper-agent flash <固件.bin> [--port 串口] [--forget-settings]
+      paper-agent reset-password
+      paper-agent quit
 
 选项：
   --background      只在托盘运行，不打开窗口（登录时自动启动用）
-  --headless        不使用图形桌面，适合没有显示器的主机
+  --server          用于没有桌面的主机：在局域网中提供网页，用密码登录
+  --headless        不使用图形桌面，网页仅限本机打开
   --silent          不发出声音，适合没有声卡的主机
   --data-dir 目录   数据文件夹，默认 ~/.local/share/paper-agent
   --verbose         输出调试信息
@@ -34,7 +38,13 @@ Paper Agent —— 墨水屏看板与语音助手
   --help            显示这段说明
 
 命令：
-  flash             把固件文件写入用 USB 连接的屏幕";
+  flash             把固件文件写入用 USB 连接的屏幕
+  reset-password    清除网页的访问密码，之后重新设置
+  quit              结束正在运行的程序";
+
+/// Where the service of a computer without a desktop keeps its data.
+#[cfg(target_os = "linux")]
+const SERVICE_DATA: &str = "/var/lib/paper-agent";
 
 fn main() -> ExitCode {
     #[cfg(windows)]
@@ -53,8 +63,8 @@ fn main() -> ExitCode {
         println!("Paper Agent {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    let (verbose, silent) = (take("--verbose"), take("--silent"));
-    let mode = match (take("--headless"), take("--background")) {
+    let (verbose, silent, server) = (take("--verbose"), take("--silent"), take("--server"));
+    let mode = match (take("--headless") || server, take("--background")) {
         (true, _) => Mode::Headless,
         (_, true) => Mode::Background,
         _ => Mode::Window,
@@ -66,11 +76,15 @@ fn main() -> ExitCode {
         (at < args.len()).then(|| args.remove(at))
     };
     let data = value("--data-dir").map(PathBuf::from);
-    let (url, state, port) = (value("--url"), value("--state"), value("--port"));
+    let (url, state, port, owner) = (value("--url"), value("--state"), value("--port"), value("--owner"));
     match args.first().map(String::as_str) {
         None => {}
         Some("music-site") => {
             let Some(folder) = data else { return ExitCode::from(2) };
+            #[cfg(target_os = "macos")]
+            if args.get(1).is_some_and(|word| word == "forget") {
+                return ExitCode::from(desktop::sites::forget(&folder) as u8);
+            }
             return ExitCode::from(desktop::sites::run(&folder) as u8);
         }
         #[cfg(target_os = "linux")]
@@ -79,25 +93,73 @@ fn main() -> ExitCode {
         }
         #[cfg(target_os = "linux")]
         Some("install-rules") => {
-            return ExitCode::from(desktop::access::install(&args[1..]) as u8);
+            let code = match owner {
+                Some(user) => desktop::access::install_for_service(&Paths::new(data), &user),
+                None => desktop::access::install(&args[1..]),
+            };
+            return ExitCode::from(code as u8);
         }
+        Some("reset-password") => return reset_password(data),
+        Some("quit") => return quit(&Paths::new(data)),
         Some("flash") => return flash(args.get(1), port, forget),
         Some(other) => {
-            let _ = (url, state);
+            let _ = (url, state, owner);
             eprintln!("不认识的参数：{other}\n\n{HELP}");
             return ExitCode::from(2);
         }
     }
     logging::init(verbose);
+    give_memory_back();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
     let audio = if silent { Audio::silent(1.0) } else { Audio::default() };
-    let code = serve(&runtime, Paths::new(data), mode, audio);
+    let (code, updated) = serve(&runtime, Paths::new(data), mode, audio, server);
     // Do not wait for threads that are stuck in a system call.
     runtime.shutdown_timeout(Duration::from_millis(300));
-    code
+    if updated { go_on_as_new_version() } else { code }
 }
 
-fn serve(runtime: &tokio::runtime::Runtime, paths: Paths, mode: Mode, audio: Audio) -> ExitCode {
+/// Become the program that was just installed, with the same options. The
+/// window opens again, because that is where somebody has asked for it.
+fn go_on_as_new_version() -> ExitCode {
+    #[cfg(unix)]
+    if let Some(program) = paper_agent::paths::program() {
+        use std::os::unix::process::CommandExt;
+        let options = std::env::args_os().skip(1).filter(|option| option != "--background");
+        let e = std::process::Command::new(program).args(options).exec();
+        eprintln!("无法启动新版本：{e}");
+        return ExitCode::FAILURE;
+    }
+    // On Windows the installer opens it.
+    ExitCode::SUCCESS
+}
+
+/// End the running program. Installers do this before they replace its file.
+fn quit(paths: &Paths) -> ExitCode {
+    match Instance::claim(paths) {
+        Ok(Err(port)) if replace_other(paths, port).is_none() => {
+            eprintln!("正在运行的 Paper Agent 没有退出。");
+            ExitCode::FAILURE
+        }
+        _ => ExitCode::SUCCESS,
+    }
+}
+
+/// Pictures of songs need many megabytes for a moment. The C library of most
+/// systems would keep them for every thread that ever drew one.
+fn give_memory_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: only sets numbers, before other threads exist.
+    unsafe {
+        const LARGE: libc::c_int = 128 * 1024;
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, LARGE);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, LARGE);
+    }
+}
+
+/// Run until somebody ends the program. Also returns whether a newer version
+/// has to be started then.
+fn serve(runtime: &tokio::runtime::Runtime, paths: Paths, mode: Mode, audio: Audio, server: bool) -> (ExitCode, bool) {
     let instance = match Instance::claim(&paths) {
         Ok(Ok(instance)) => instance,
         // Opening the program after an upgrade means the new one.
@@ -105,35 +167,36 @@ fn serve(runtime: &tokio::runtime::Runtime, paths: Paths, mode: Mode, audio: Aud
             Some(instance) => instance,
             None => {
                 eprintln!("正在运行的是另一个版本，它没有退出。请先从托盘退出，再重新打开。");
-                return ExitCode::FAILURE;
+                return (ExitCode::FAILURE, false);
             }
         },
         Ok(Err(port)) => {
             if mode != Mode::Window {
                 eprintln!("Paper Agent 已经在运行：http://127.0.0.1:{port}");
-                return ExitCode::SUCCESS;
+                return (ExitCode::SUCCESS, false);
             }
             let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
-            return match show_other(port, token) {
+            let code = match show_other(port, token) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => {
                     eprintln!("Paper Agent 已经在运行，但没有响应。请稍后再试，或结束它后重新打开。");
                     ExitCode::FAILURE
                 }
             };
+            return (code, false);
         }
         Err(e) => {
             eprintln!("无法使用数据文件夹 {}：{e}", paths.data.display());
-            return ExitCode::FAILURE;
+            return (ExitCode::FAILURE, false);
         }
     };
     let _runtime = runtime.enter();
-    let (app, requests) = App::new(paths, Http::default(), audio);
+    let (app, requests) = App::new(paths, Http::default(), audio, server);
     match runtime.block_on(app.server().listen()) {
         Ok(address) => instance.publish(address.port()),
         Err(e) => {
             error!("无法启动网页服务：{e}");
-            return ExitCode::FAILURE;
+            return (ExitCode::FAILURE, false);
         }
     }
     let running = runtime.spawn(app.core.clone().run());
@@ -146,7 +209,7 @@ fn serve(runtime: &tokio::runtime::Runtime, paths: Paths, mode: Mode, audio: Aud
     if closed.is_err() {
         error!("有服务没有按时结束。");
     }
-    ExitCode::SUCCESS
+    (ExitCode::SUCCESS, app.update.is_installed())
 }
 
 /// End properly when the session or a service manager asks for it.
@@ -165,6 +228,21 @@ async fn signals(app: Arc<App>) {
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
     let _ = app.requests().send(Request::Quit);
+}
+
+/// Let the next visitor choose a new password. The running program notices.
+fn reset_password(data: Option<PathBuf>) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    let data = data.or_else(|| Some(PathBuf::from(SERVICE_DATA)).filter(|folder| folder.exists()));
+    match Login::new(Paths::new(data).login()).clear() {
+        Ok(true) => println!("已清除访问密码。请在局域网中重新打开网页，设置新密码。"),
+        Ok(false) => println!("没有设置访问密码。"),
+        Err(e) => {
+            eprintln!("无法清除访问密码：{e}。请使用 sudo 运行。");
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 /// Write a firmware file from the command line.

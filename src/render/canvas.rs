@@ -387,6 +387,31 @@ impl Gray {
         self.fill(&path, value);
     }
 
+    /// Turn the shades of a picture into dots, for panels that show black and
+    /// white much faster than anything between.
+    pub fn dither(&mut self, area: Rect) {
+        let (left, width) = (area.x0 as usize, area.width() as usize);
+        // Errors of this row and of the one below, with a spare cell at both
+        // ends.
+        let (mut now, mut below) = (vec![0f32; width + 2], vec![0f32; width + 2]);
+        for y in area.y0 as usize..area.y1 as usize {
+            let row = &mut self.px[y * self.w + left..][..width];
+            for (x, p) in row.iter_mut().enumerate() {
+                // Black dots spread on paper, so the middle tones are raised.
+                let wanted = (*p as f32 / 255.0).powf(0.75) + now[x + 1];
+                let white = wanted >= 0.5;
+                *p = if white { 255 } else { 0 };
+                let error = (wanted - white as u8 as f32) / 16.0;
+                now[x + 2] += error * 7.0;
+                below[x] += error * 3.0;
+                below[x + 1] += error * 5.0;
+                below[x + 2] += error;
+            }
+            std::mem::swap(&mut now, &mut below);
+            below.fill(0.0);
+        }
+    }
+
     /// Reduce to black and white, leaving pictures untouched.
     pub fn threshold(&mut self, keep: Option<Rect>) {
         for (y, line) in self.px.chunks_exact_mut(self.w).enumerate() {

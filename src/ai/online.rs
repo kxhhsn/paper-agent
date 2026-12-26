@@ -1,4 +1,4 @@
-//! OpenAI-compatible services and Meta Muse transcription.
+//! OpenAI-compatible services.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -18,7 +18,6 @@ use crate::util::{Fail, Res, chars, printable, service};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 const LIMIT: usize = 4 * 1024 * 1024;
-const MUSE: &str = "https://api.meta.ai/v1/asr/transcribe";
 
 fn is_mimo(model: &str) -> bool {
     model.to_lowercase().starts_with("mimo-")
@@ -178,30 +177,6 @@ impl Ai {
         match result.as_deref().map(str::trim).filter(|t| !t.is_empty() && !t.contains(&key)) {
             Some(text) => Ok(text.to_string()),
             None => service("在线语音识别未返回有效文字，请再说一次。"),
-        }
-    }
-
-    pub(super) async fn muse(&self, recording: &Recording, patience: Duration) -> Res<String> {
-        let key = self.keys.require_muse()?;
-        let settings = json!({"model": "muse-voice-transcribe-1.0", "mode": "PUSH_TO_TALK",
-                              "audioEncoding": "WAV", "languageBias": ["Mandarin Chinese"]});
-        let settings = Part::text(settings.to_string()).mime_str("application/json").expect("valid type");
-        let form = Form::new().part("request", settings).part("audio", wav_part(recording));
-        let request = self.provider(reqwest::Method::POST, MUSE, &key).multipart(form).timeout(patience);
-        let (status, value) = http::json(request, LIMIT).await.map_err(|e| {
-            Fail::Service(match e {
-                HttpError::NotJson => "Meta Muse 返回了无效的转写数据。".into(),
-                _ => "连接 Meta Muse 转写服务失败或超时。".into(),
-            })
-        })?;
-        match status {
-            200 => match value["transcript"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
-                Some(text) => Ok(text.to_string()),
-                None => service("Meta Muse 没有听清楚，请再说一次。"),
-            },
-            401 | 403 => service("Meta Muse 未授权，请检查密钥和模型访问权限。"),
-            429 => service("Meta Muse 转写达到频率或额度限制。"),
-            _ => service("Meta Muse 暂时无法处理这段录音。"),
         }
     }
 }

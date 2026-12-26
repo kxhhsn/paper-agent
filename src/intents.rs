@@ -24,7 +24,19 @@ fn contains_any(text: &str, words: &[&str]) -> bool {
 // ---------------------------------------------------------------- screen
 
 pattern!(SPACES, r"\s+");
-pattern!(SCREEN_LEAD, r"^(?:(?:请你|你帮我|你给我|请|麻烦|帮我|给我|能不能帮我|可以帮我|能否帮我))+,?");
+pattern!(NOISE, r"[\s，。！？、,.!?；;：:]");
+pattern!(
+    SCREEN_LEAD,
+    r"^(?:嗯|呃|啊|那|那个|好|好的|请你|你帮我|你给我|请|你|麻烦|帮我|给我|能不能帮我|可以帮我|能否帮我|[,，])+"
+);
+pattern!(SCREEN_ITSELF, r"^(?:让|把|在)?(?:屏幕|墨水屏|显示屏)(?:上|里)?");
+pattern!(
+    SCREEN_LOCK,
+    r"(?x)^(?:(?:让|把|将)?(?:屏幕|墨水屏))?(?:进入|切换到|切到|打开|开启|显示)?
+        (?:锁屏|锁定|息屏|熄屏|待机|休眠|屏保)(?:状态|模式|页面|界面|画面|屏幕)?(?:一下)?(?:吧)?$
+    | ^(?:把|将)?(?:屏幕|墨水屏)(?:关掉|关闭|关了|关上|锁上|锁住)(?:吧)?$
+    | ^(?:关掉|关闭|关上|锁住)(?:屏幕|墨水屏)(?:吧)?$"
+);
 pattern!(SCREEN_TAIL, r"(?:一下)?(?:吧|好吗|好不好|可以吗)?$");
 pattern!(SCREEN_OPEN, r"^(?:打开|进入|切换到|切到|显示|回到|返回)(.+)$");
 pattern!(SCREEN_SHOW, r"^把(.+?)(?:打开|显示出来|切出来)$");
@@ -34,6 +46,11 @@ pub fn screen_command(text: &str) -> Option<(&'static [&'static str], String)> {
     let text = SPACES.replace_all(text, "");
     let text = text.trim_matches(['，', '。', '！', '？', '、', ',', '.', '!', '?', '；', ';', '：', ':', ' ']);
     let text = SCREEN_LEAD.replace(text, "");
+    if SCREEN_LOCK.is_match(&text) {
+        // E-paper has no light to switch off. It shows the time instead.
+        return Some((&["open_clock"], "好的，已显示时钟。".into()));
+    }
+    let text = SCREEN_ITSELF.replace(&text, "");
     let text = SCREEN_TAIL.replace_all(&text, "");
     let single: Option<(&'static [&'static str], &str)> = match &*text {
         "返回" | "返回上一页" | "回到上一页" | "上一页" => Some((&["back"], "好的，返回上一页。")),
@@ -58,6 +75,7 @@ pub fn screen_command(text: &str) -> Option<(&'static [&'static str], String)> {
         "时钟" | "时钟页面" | "时间" | "时间页" | "时间页面" | "时间界面" => {
             (&["open_clock"], "时钟")
         }
+        "日历" | "日历页面" | "月历" | "日历页" => (&["open_calendar"], "日历"),
         "音乐" | "音乐页面" | "音乐界面" | "音乐页" | "音乐播放器" | "播放页面" => {
             (&["open_music"], "音乐页面")
         }
@@ -70,278 +88,150 @@ pub fn screen_command(text: &str) -> Option<(&'static [&'static str], String)> {
     Some((actions, format!("好的，已打开{name}。")))
 }
 
-// ----------------------------------------------------------------- music
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FollowUp {
-    /// The user says the login is done.
-    Ready,
-    Cancel,
-    /// Which song was it?
-    Recall,
-    Retry,
-}
-
-impl FollowUp {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Ready => "ready",
-            Self::Cancel => "cancel",
-            Self::Recall => "recall",
-            Self::Retry => "retry",
-        }
-    }
-}
-
-pattern!(FOLLOW_NOISE, r"[\s，。！？、,.!?；;：:]");
-pattern!(
-    FOLLOW_READY,
-    r"^(?:请|你|帮我|我|已经|已|这边|现在|都|刚才|qq音乐|qq)*(?:登录|登上|登好|扫码|扫完)(?:成功|好了|好|过|完|了|啦|的|啊)*$"
-);
-pattern!(FOLLOW_CANCEL, r"^(?:取消|算了|不放了|不要(?:再)?试了|不用(?:再)?试了|别放了|别再试了|取消播放|取消点歌)$");
-pattern!(
-    FOLLOW_RECALL,
-    r"^(?:请问|你|那|我|刚才|刚刚|前面|之前|刚|要|想|让你|说|播放|点|放|听|的)*(?:什么歌|哪首歌|哪一首|歌名是什么)(?:啊|呀|呢|了)*$"
-);
-pattern!(
-    FOLLOW_RETRY,
-    r"^(?:呃|嗯|那|好|了|现在|我|都|刚刚|刚才|这边|已经|已|qq音乐|qq|登录|登上|登好|扫码|成功|过|完成|完|啦|啊|请|你|让他|让它|帮我|给我|麻烦|可以|就|能不能)*(?:重试|重新试|再试|再尝试|重新播放|再播放|再放|继续播放刚才|播放刚才|再搜|重新搜|试试)(?:试|着|搜|播放|一下|下|一遍|一次|一首|刚才|之前|的|那首|这首|歌|音乐|吧|呢|看看|好吗|可以吗)*$"
-);
-
-/// A remark about a song request that is still waiting. Never inferred from a
-/// negation, from the assistant's own words or from a login alone.
-pub fn follow_up(text: &str) -> Option<FollowUp> {
-    let value = FOLLOW_NOISE.replace_all(text, "").to_lowercase().replace("登陆", "登录");
-    if value.chars().count() > 80 {
-        return None;
-    }
-    [
-        (&*FOLLOW_READY, FollowUp::Ready),
-        (&*FOLLOW_CANCEL, FollowUp::Cancel),
-        (&*FOLLOW_RECALL, FollowUp::Recall),
-        (&*FOLLOW_RETRY, FollowUp::Retry),
-    ]
-    .into_iter()
-    .find(|(pattern, _)| pattern.is_match(&value))
-    .map(|(_, kind)| kind)
+/// A wish about the device that needs no model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceAsk {
+    /// Show the weather of a city or a price. Whether there is one of this
+    /// name has to be found out.
+    Show {
+        page: &'static str,
+        name: String,
+        /// The answer should tell it as well.
+        tell: bool,
+    },
+    Volume(Loudness),
+    /// Hear the music on the NOTE4, or on this computer, and maybe begin now.
+    Place {
+        note: bool,
+        play: bool,
+    },
+    /// Which stations there are.
+    Stations,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MusicAction {
-    Play,
-    Pause,
-    Resume,
-    Stop,
-    Next,
-    Previous,
-    /// Some seconds on in the song; the query tells how many.
-    Forward,
-    Rewind,
-    /// The same song from its beginning.
-    Restart,
-    /// Another source; the query is its name, or empty for the next one.
-    Switch,
+pub enum Loudness {
+    Up,
+    Down,
+    Mute,
+    Unmute,
+    To(u8),
 }
 
-impl MusicAction {
-    pub const ALL: [Self; 10] = [
-        Self::Play,
-        Self::Pause,
-        Self::Resume,
-        Self::Stop,
-        Self::Next,
-        Self::Previous,
-        Self::Forward,
-        Self::Rewind,
-        Self::Restart,
-        Self::Switch,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Play => "play",
-            Self::Pause => "pause",
-            Self::Resume => "resume",
-            Self::Stop => "stop",
-            Self::Next => "next",
-            Self::Previous => "previous",
-            Self::Forward => "forward",
-            Self::Rewind => "rewind",
-            Self::Restart => "restart",
-            Self::Switch => "switch",
-        }
-    }
-    pub fn parse(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|a| a.name() == text)
-    }
-}
-
-pattern!(MUSIC_LEAD, r"^(?:请帮我|请给我|请|麻烦|帮我|给我|能不能帮我|我要|我想)");
-pattern!(MUSIC_PLAY, r"^(?:播放|拨放|放一首|放首|放点|放一下|放|来一首|来首)(.*)$");
-pattern!(MUSIC_FILLER, r"^(?:一首|首|一下|点)");
-// “音乐之声” is the name of a station.
-pattern!(MUSIC_KIND, r"^(?:音乐|歌曲)([^之])");
-pattern!(MUSIC_TAIL, r"(?:这首歌|这首歌曲|这首音乐|这首|的歌曲|的歌|歌曲|音乐|歌)$");
-
-pub fn music_command(text: &str) -> Option<(MusicAction, String)> {
-    use MusicAction::*;
-    let text = text.trim().trim_matches(EDGE);
-    let text = MUSIC_LEAD.replace(text, "");
-    let text = text.trim();
-    let control = match text {
-        "暂停" | "暂停播放" | "暂停音乐" | "音乐暂停" | "先暂停" | "先暂停一下" | "暂停一下" => {
-            Some(Pause)
-        }
-        "继续" | "继续播放" | "继续播放音乐" | "继续音乐" | "恢复播放" | "恢复音乐" => {
-            Some(Resume)
-        }
-        "停止" | "停止播放" | "停止音乐" | "关闭音乐" | "音乐关掉" | "关掉音乐" | "别放了" => {
-            Some(Stop)
-        }
-        "下一首" | "下首" | "换一首" | "换首歌" | "播放下一首" | "切歌" => Some(Next),
-        "上一首" | "上首" | "播放上一首" => Some(Previous),
-        _ => None,
-    };
-    if let Some(action) = control {
-        return Some((action, String::new()));
-    }
-    if let Some(found) = steering(text) {
-        return Some(found);
-    }
-    if contains_any(text, &["能不能播放", "可以播放吗", "会播放吗", "为什么", "怎么播放"]) {
-        return None;
-    }
-    let found = MUSIC_PLAY.captures(text)?;
-    let query = found[1].trim().trim_matches(['《', '》', '"', '\'', ' ']);
-    let query = MUSIC_FILLER.replace(query, "");
-    let query = MUSIC_KIND.replace(query.trim(), "$1");
-    let query = MUSIC_TAIL.replace(query.trim(), "");
-    Some((Play, query.trim().to_string()))
-}
-
-const NUMBER: &str = r"\d{1,3}|[一二两三四五六七八九十半]{1,3}";
+const LOUD: &str = "音量|声音|音乐声|音乐的声音|音乐";
+const BIT: &str = "一点儿|一点|点儿|点|一些|些|一下";
+pattern!(DEVICE_LEAD, r"^(?:嗯|呃|啊|请|你|麻烦|帮我|给我|能不能|可以|再|稍微|把|将|[,，])+");
+pattern!(DEVICE_TAIL, r"(?:一下)?(?:吧|好吗|好不好|可以吗|行吗|谢谢)?$");
 pattern!(
-    JUMP,
+    LOUDER,
     &format!(
-        r"^(?:(?P<on>往前快进|向前快进|快进)|(?P<back>往后退|往回倒|往回退|倒回去|后退|快退|倒退|倒回))(?:到)?(?:(?P<count>{NUMBER})(?:个)?(?P<unit>秒钟|秒|分钟|分))?(?:一下|一点|一些|点)?$"
+        r"(?x)^(?:{LOUD})(?:再|稍微|给我)?(?:调|开|放|弄|加|增|提|变)?(?:大|高|响)(?:{BIT})?$ | ^(?:{LOUD})(?:增加|增大|加大|提高|加)$
+        | ^(?:调大|调高|加大|增大|提高|增加|放大|开大)(?:{BIT})?(?:{LOUD})$ | ^大(?:点|一点)?声(?:{BIT})?$ | ^(?:{LOUD})太(?:小|低|轻)了?$"
     )
 );
 pattern!(
-    RESTART,
-    r"^(?:从头开始|从头|重头)(?:再)?(?:播放|放|播|听|来)(?:一遍|一次)?(?:这首歌?|这一首)?$|^(?:重新播放|重新放|再放一遍|再播一遍|再听一遍)(?:这首歌?|这一首)?$"
+    QUIETER,
+    &format!(
+        r"(?x)^(?:{LOUD})(?:再|稍微|给我)?(?:调|开|放|弄|减|降|变)?(?:小|低|轻)(?:{BIT})?$ | ^(?:{LOUD})(?:减小|降低|减少|减)$
+        | ^(?:调小|调低|减小|降低|减少|关小)(?:{BIT})?(?:{LOUD})$ | ^(?:小|轻)(?:点|一点)?声(?:{BIT})?$ | ^(?:{LOUD})太(?:大|响|吵|高)了?$"
+    )
 );
-pattern!(SOURCE_NEXT, r"^(?:切换|更换|换|切)(?:一下|一个|个|下一个)?(?:音源|音乐源|音乐来源)$|^下一个音源$");
 pattern!(
-    SOURCE_TO,
-    r"(?i)^(?:把?(?:音源|音乐源|音乐来源|音乐))?(?:切换到|切换成|切换为|切到|切成|换到|换成|换为|改成|改用|改为|转到)(网易云音乐|网易云|QQ音乐|QQ|酷狗音乐|酷狗|NAS音乐服务器|NAS|音乐服务器|服务器|网络电台|网络音乐|电台|广播|本地音乐|本地歌曲|本地)$"
+    LOUDNESS,
+    r"^(?:音量|声音)(?:调|设|开|调整|设置|改)?(?:到|成|为)?(?:百分之)?(?P<level>\d{1,3}|[一二两三四五六七八九十]{1,3}|一?百|一半|最大|最小)(?:%)?$"
 );
-// Other things can be opened too, so here the name has to be clear. A
-// station that is “opened” plays at once.
-pattern!(SOURCE_OPEN, r"(?i)^(?:打开|进入)(网易云音乐|网易云|QQ音乐|酷狗音乐|酷狗|音乐服务器|本地音乐)$");
+pattern!(MUTE, r"^(?:静音|开启静音|打开静音|声音关掉|声音关闭|关掉声音|关闭声音)$");
+pattern!(UNMUTE, r"^(?:取消静音|关闭静音|解除静音|打开声音|恢复声音|声音打开)$");
+pattern!(
+    PLACE,
+    r"(?ix)^(?:音乐|歌|声音)?(?:用|在|换到|切换到|切到|改用|改到|改成|改为|转到|换成|换回|切回|回到|让)
+        (?:(?P<note>note\s*(?:4|四)|诺特\s*(?:4|四))|电脑音箱|电脑|音箱|蓝牙音箱)(?:上|里)?(?:来)?
+        (?P<play>播放音乐|播放|播音乐|播|放音乐|放歌|放)?$"
+);
+pattern!(STATIONS, r"电台|频道|广播");
+pattern!(HOW_MANY, r"几个|哪些|多少个|多少|列表|都有什么|有什么");
+pattern!(
+    SHOW,
+    r"(?x)^(?P<screen>(?:让|在)?(?:屏幕|墨水屏)(?:上|里)?)?
+        (?:打开|显示|切换到|切到|调到|翻到|转到|进入|看一下|看看|看)
+        (?:(?P<first>行情|天气)(?:页面|页|界面)?(?:并且|并|然后|再|，|,)*(?:打开|显示|切换到|切到|调到|翻到|看)?)?
+        (?P<name>.{1,20}?)(?:的)?(?P<kind>行情|股票|价格|走势|股价|天气预报|天气|页面|页)*$"
+);
 
-/// Going forward or back in a song, and changing the source.
-fn steering(text: &str) -> Option<(MusicAction, String)> {
+/// What a short sentence asks of the device.
+pub fn device_ask(text: &str) -> Option<DeviceAsk> {
     let text = SPACES.replace_all(text, "");
-    let text = SCREEN_TAIL.replace_all(text.trim_matches(EDGE), "");
-    if let Some(found) = JUMP.captures(&text) {
-        let count = found.name("count").map_or(Some(10.0), |count| spoken_number(count.as_str()))?;
-        let minutes = found.name("unit").is_some_and(|unit| unit.as_str().starts_with('分'));
-        let seconds = if minutes { count * 60.0 } else { count };
-        let action = if found.name("on").is_some() { MusicAction::Forward } else { MusicAction::Rewind };
-        return Some((action, format!("{seconds:.0}")));
+    let text = text.trim_matches(['，', '。', '！', '？', '、', ',', '.', '!', '?', '；', ';']);
+    let asks = text.chars().count() <= 16 && STATIONS.is_match(text) && HOW_MANY.is_match(text);
+    if asks && !contains_any(text, &["为什么", "怎么"]) {
+        return Some(DeviceAsk::Stations);
     }
-    if RESTART.is_match(&text) {
-        return Some((MusicAction::Restart, String::new()));
+    let text = DEVICE_LEAD.replace(text, "");
+    let text = DEVICE_TAIL.replace(&text, "");
+    let volume = match () {
+        _ if MUTE.is_match(&text) => Some(Loudness::Mute),
+        _ if UNMUTE.is_match(&text) => Some(Loudness::Unmute),
+        _ if LOUDER.is_match(&text) => Some(Loudness::Up),
+        _ if QUIETER.is_match(&text) => Some(Loudness::Down),
+        _ => LOUDNESS.captures(&text).and_then(|found| {
+            let level = match &found["level"] {
+                "一半" => 50.0,
+                "最大" | "百" | "一百" => 100.0,
+                "最小" => 5.0,
+                number => spoken_number(number)?,
+            };
+            (level <= 100.0).then_some(Loudness::To(level as u8))
+        }),
+    };
+    if let Some(volume) = volume {
+        return Some(DeviceAsk::Volume(volume));
     }
-    if SOURCE_NEXT.is_match(&text) {
-        return Some((MusicAction::Switch, String::new()));
+    if let Some(found) = PLACE.captures(&text) {
+        let (note, play) = (found.name("note").is_some(), found.name("play").is_some());
+        // “在电脑上” alone may be the answer to anything.
+        let clear = play || !text.starts_with(['用', '在', '让']);
+        return clear.then_some(DeviceAsk::Place { note, play });
     }
-    let found = SOURCE_TO.captures(&text).or_else(|| SOURCE_OPEN.captures(&text))?;
-    Some((MusicAction::Switch, source_named(&found[1]).to_string()))
+    let found = SHOW.captures(&text)?;
+    let kind = found.name("kind").map_or("", |kind| kind.as_str());
+    // “看一下黄金的价格” is answered; on the screen it is also shown.
+    let looks = text.contains('看') && found.name("screen").is_none();
+    let page = match (found.name("first").map(|f| f.as_str()), kind) {
+        _ if looks => return None,
+        (Some("天气"), _) | (None, "天气" | "天气预报") => "weather",
+        (Some(_), _) | (None, "行情" | "股票" | "价格" | "走势" | "股价") => "quotes",
+        (None, _) => "",
+    };
+    let name = found["name"].trim_matches(['，', ',', '的']).to_string();
+    Some(DeviceAsk::Show { page, name, tell: found.name("screen").is_some() && text.contains('看') })
 }
 
-/// A number below a hundred, in digits or as it is spoken.
-fn spoken_number(text: &str) -> Option<f64> {
-    if text == "半" {
-        return Some(0.5);
-    }
-    if let Ok(number) = text.parse() {
-        return Some(number);
-    }
-    let digit = |c: char| match c {
-        '两' => Some(2),
-        _ => "一二三四五六七八九".chars().position(|d| d == c).map(|i| i + 1),
-    };
-    let (tens, ones) = match text.split_once('十') {
-        Some((tens, ones)) => (if tens.is_empty() { 1 } else { digit(tens.chars().next()?)? }, ones),
-        None => (0, text),
-    };
-    let ones = match ones.chars().count() {
-        0 => 0,
-        1 => digit(ones.chars().next()?)?,
-        _ => return None,
-    };
-    Some((tens * 10 + ones) as f64)
-}
+// ----------------------------------------------------------------- music
 
-/// The source people mean by a name.
-fn source_named(name: &str) -> &'static str {
-    match SPACES.replace_all(name, "").to_lowercase().as_str() {
-        "网易云音乐" | "网易云" => "netease",
-        "qq音乐" | "qq" => "qq",
-        "酷狗音乐" | "酷狗" => "kugou",
-        "本地" | "本地音乐" | "本地歌曲" => "local",
-        "在线" => "online",
-        "音乐服务器" | "服务器" | "nas" | "nas音乐服务器" => "server",
-        _ => "radio",
-    }
-}
+mod music;
+mod talk;
+mod wish;
 
-const SOURCES: &str = "网易云音乐|网易云|QQ\\s*音乐|酷狗音乐|酷狗|音乐服务器|服务器|NAS|网络电台|电台|广播|本地|在线";
-const PLAY: &str = "播放|拨放|放一首|放首|放|来一首";
-pattern!(SOURCED_LEAD, r"^(?:(?:请你|请|麻烦你|麻烦|帮我|给我|我要|我想)\s*)+");
-pattern!(SOURCED_RADIO, r"^(?:打开|收听|听一下|听|我想听|我要听)(?:网络)?(?:电台|广播)(?:吧|好吗|可以吗)?$");
-pattern!(SOURCED_BEFORE, &format!(r"(?i)^(?:用|在|从)?\s*({SOURCES})(?:上|里)?\s*({PLAY})(.*)$"));
-pattern!(SOURCED_AFTER, &format!(r"(?i)^({PLAY})\s*({SOURCES})(?:上的?|里的?|的)?(.*)$"));
+use music::spoken_number;
+pub use music::{
+    FollowUp, MusicAction, follow_up, is_mood, may_be_a_command, may_mean_music, music_action_supported, music_command,
+    named_song, refuses, sourced_music_command,
+};
+pub use talk::{
+    accepted_song, asks_about_before, asks_about_music, asks_for_abilities, asks_for_words, claims_action, claims_data,
+    claims_music, continues_music, continues_words, is_question, is_small_talk, means_one, mentions_music,
+    offers_music, wants_data, whole_question,
+};
+pub use wish::{Tongue, Wish, open_wish, short_command, tongue};
 
-/// Source and query when the user names a music service.
-pub fn sourced_music_command(text: &str) -> Option<(&'static str, String)> {
-    let words = text.trim().trim_matches(EDGE);
-    let words = SOURCED_LEAD.replace(words, "");
-    if SOURCED_RADIO.is_match(&words) {
-        return Some(("radio", String::new()));
-    }
-    let (source, verb, tail) = if let Some(c) = SOURCED_BEFORE.captures(&words) {
-        (c[1].to_string(), c[2].to_string(), c[3].to_string())
-    } else {
-        let c = SOURCED_AFTER.captures(&words)?;
-        (c[2].to_string(), c[1].to_string(), c[3].to_string())
-    };
-    let (MusicAction::Play, query) = music_command(&format!("{verb}{tail}"))? else { return None };
-    Some((source_named(&source), query))
-}
-
-pattern!(REFUSAL, r"不要|不用|别再|不想|不许|取消|为什么|怎么");
-
-/// Whether the user's own words support a playback action chosen by a model.
-pub fn music_action_supported(action: MusicAction, text: &str) -> bool {
-    let words: &[&str] = match action {
-        MusicAction::Play => &["播", "放", "听", "歌", "音乐", "曲", "电台", "广播", "来一首", "来点", "来首"],
-        MusicAction::Pause => &["暂停", "停一下", "先停"],
-        MusicAction::Stop => &["停止", "关闭音乐", "关掉", "别放了", "停了"],
-        MusicAction::Resume => &["继续", "恢复播放", "接着"],
-        MusicAction::Next => &["下一首", "下首", "切歌", "换首", "换歌", "换一"],
-        MusicAction::Previous => &["上一首", "上首", "前一首"],
-        MusicAction::Forward => &["快进", "往前", "跳过", "前进"],
-        MusicAction::Rewind => &["后退", "快退", "倒", "退回"],
-        MusicAction::Restart => &["从头", "重头", "重新", "再放", "再听"],
-        MusicAction::Switch => &["音源", "切", "换", "改用", "改成", "打开"],
+/// The same for other changes a model may choose. Opening a page does no harm.
+pub fn device_action_supported(name: &str, text: &str) -> bool {
+    let words: &[&str] = match name {
+        "volume" => &["音量", "声", "静音", "响", "吵", "听不", "安静"],
+        "music_place" => &["播", "放", "听", "音乐", "歌", "音箱", "喇叭", "声音"],
+        _ => &["源", "来源", "接口", "数据", "换", "用"],
     };
     contains_any(text, words)
-}
-
-pub fn refuses(text: &str) -> bool {
-    REFUSAL.is_match(text)
 }
 
 // --------------------------------------------------------------- weather
@@ -587,7 +477,7 @@ pub enum TimeAsk {
 }
 
 pub fn time_ask(text: &str) -> Option<TimeAsk> {
-    let text = FOLLOW_NOISE.replace_all(text, "");
+    let text = NOISE.replace_all(text, "");
     let found = TIME_ASK.captures(&text)?;
     // “什么时候” alone is a question about something else.
     if found.name("time").is_some_and(|t| t.as_str() == "什么时候" || &*text == "时间") {
@@ -659,6 +549,20 @@ pub fn fact_slot(fact: &str) -> Option<u8> {
 
 // --------------------------------------------------------------- replies
 
+/// Whether a model only wrote that it has nothing to say.
+pub fn is_nothing(reply: &str) -> bool {
+    let reply = reply.trim();
+    let bare = reply.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let framed = bare.len() < reply.len();
+    match bare.as_str() {
+        "" | "empty" | "null" | "none" | "nil" | "n/a" | "no response" | "empty response" => true,
+        "空" | "无" | "空白" | "无内容" | "无回答" | "无回复" => {
+            framed && !reply.ends_with(['。', '！', '!'])
+        }
+        _ => false,
+    }
+}
+
 /// Compare transcripts without spaces, punctuation or case.
 pub fn transcript_key(text: &str) -> String {
     let noise = ['，', '。', '！', '？', '、', ',', '?', '!', '：', ':'];
@@ -690,9 +594,9 @@ pub fn remove_opening_echo(transcript: &str, reply: &str) -> String {
 
 pattern!(PARAGRAPH, r"\n\s*\n");
 
-/// Drop Markdown marks and paragraphs a model repeated.
+/// Drop marks, pictures and paragraphs a model repeated.
 pub fn clean_reply(content: &str) -> String {
-    let content: String = content.trim().chars().filter(|c| !matches!(c, '*' | '#' | '`')).collect();
+    let content = crate::ai::stream::plain(content.trim()).trim().to_string();
     let mut kept: Vec<&str> = Vec::new();
     for paragraph in PARAGRAPH.split(&content) {
         if kept.last().is_none_or(|last| last.trim() != paragraph.trim()) {
@@ -766,6 +670,194 @@ mod tests {
         assert_eq!(sourced_music_command("从服务器放一首童年"), Some(("server", "童年".into())));
         assert_eq!(sourced_music_command("我想听广播"), Some(("radio", String::new())));
         assert_eq!(sourced_music_command("播放晴天"), None);
+    }
+
+    #[test]
+    fn the_device_understands_short_wishes() {
+        use DeviceAsk::*;
+        let show = |page, name: &str, tell| Some(Show { page, name: name.into(), tell });
+        let place = |note, play| Some(Place { note, play });
+        for (text, ask) in [
+            ("音量大一点", Some(Volume(Loudness::Up))),
+            ("把声音调大一点。", Some(Volume(Loudness::Up))),
+            ("帮我大点声", Some(Volume(Loudness::Up))),
+            ("声音太小了", Some(Volume(Loudness::Up))),
+            ("调低音量", Some(Volume(Loudness::Down))),
+            ("小声点", Some(Volume(Loudness::Down))),
+            ("音乐声小一点吧", Some(Volume(Loudness::Down))),
+            ("音量调到30", Some(Volume(Loudness::To(30)))),
+            ("把音量调到百分之五十", Some(Volume(Loudness::To(50)))),
+            ("声音开到最大", Some(Volume(Loudness::To(100)))),
+            ("静音", Some(Volume(Loudness::Mute))),
+            ("取消静音", Some(Volume(Loudness::Unmute))),
+            ("在 NOTE4 上播放", place(true, true)),
+            ("换到note 4播放", place(true, true)),
+            ("用电脑播放音乐", place(false, true)),
+            ("切回电脑音箱", place(false, false)),
+            ("在电脑上", None),
+            ("电台有几个频道", Some(Stations)),
+            ("收藏了哪些电台？", Some(Stations)),
+            ("打开行情页面并调到比特币页面。", show("quotes", "比特币", false)),
+            ("切换到北京的天气", show("weather", "北京", false)),
+            ("显示黄金走势", show("quotes", "黄金", false)),
+            ("嗯，屏幕看一下上证指数。", show("", "上证指数", true)),
+            ("看一下上证指数", None),
+            ("音量是什么意思", None),
+            ("今天过得怎么样", None),
+            ("声音怎么这么小", None),
+        ] {
+            assert_eq!(device_ask(text), ask, "{text}");
+        }
+        for text in ["屏幕进入锁屏状态。", "锁屏", "让屏幕待机", "把屏幕关掉", "进入待机模式吧"]
+        {
+            assert_eq!(screen_command(text).map(|(actions, _)| actions), Some(&["open_clock"][..]), "{text}");
+        }
+        assert_eq!(screen_command("屏幕打开天气").map(|(actions, _)| actions), Some(&["open_weather"][..]));
+        assert_eq!(music_command("你直接播放《因为爱情》"), Some((MusicAction::Play, "因为爱情".into())));
+    }
+
+    #[test]
+    fn a_model_may_say_that_it_says_nothing() {
+        for text in ["[Empty]", "", "  ", "(empty)", "null", "[无]", "……", "None."] {
+            assert!(is_nothing(text), "{text}");
+        }
+        for text in ["无。", "好", "Empty 是空的意思", "没有"] {
+            assert!(!is_nothing(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn songs_are_changed_in_many_words() {
+        use MusicAction::*;
+        let all = [
+            (
+                Next,
+                "下一首 下一首。 下首 下一首歌。 换一首 换一首歌。 换一首歌曲 换首歌 换歌 切歌 切换歌曲 切换音乐 换个歌 换首别的 换别的歌 \
+                 换其他歌曲 换成别的歌 换一首别的歌吧 再换一首 帮我换一首歌 能不能换一首歌 嗯，换一首歌。 那换一首吧 播放下一首 \
+                 放下一首歌 切到下一首 切换到下一首 跳到下一首歌 播放下一个 下一曲 听别的歌 放点别的 放点其他音乐 来点别的音乐吧 \
+                 再来一首 再放一首歌 跳过 跳过这首歌 跳过这一首 不想听这首 不想听这首歌了，换一首 这首不好听，换一首歌 \
+                 这首歌难听，切歌 另外一首 换一首好吗 可以换一首歌吗 \
+                 这歌我听过太多遍了，换掉 我不喜欢这个歌手，换一个 这个太吵了，换一首吧 别放这个了，放点别的吧 换一首好听的 换个歌手 \
+                 怎么还是这首，换一首 小爱同学，换一首歌 把这首换掉 把这首歌切掉吧 随便换一首别的 \
+                 换一首，这首不好听 下一首，这个太吵了",
+            ),
+            (
+                Previous,
+                "上一首 上首 上一首歌。 播放上一首 放上一首歌 切回上一首 回到上一首 上一曲 前一首 放刚才那首歌 切回刚才那首",
+            ),
+            (
+                Pause,
+                "暂停 暂停音乐 音乐暂停 先暂停一下 停一下，我接个电话 先停一下音乐，有人来了 暂停一下吧 停一下音乐 把音乐暂停 歌曲暂停一下",
+            ),
+            (Resume, "继续 继续播放 继续放歌 接着放 恢复播放 恢复音乐 继续播放音乐吧"),
+            (
+                Stop,
+                "停止 停止播放 停止播放音乐 关闭音乐 关掉音乐 音乐关了 把音乐关掉 音乐停掉 别放了 别再放了 不要放歌了 不听了 不想听了 不想听歌",
+            ),
+            (
+                Play,
+                "播放 播放音乐 播放一个音乐。 播放一首歌 放首歌 放歌 来首歌 来一首 来点音乐 听歌 我想听歌 我想听音乐 随便放一首 随便来首歌 \
+                 播放任意一首歌 放点好听的 放点好听的歌 播放一段音乐 播放一首歌给我听 点首歌吧",
+            ),
+        ];
+        for (action, texts) in all {
+            for text in texts.split_whitespace() {
+                assert_eq!(music_command(text), Some((action, String::new())), "{text}");
+            }
+        }
+        for (text, song) in [
+            ("播放一个人", "一个人"),
+            ("播放一生所爱", "一生所爱"),
+            ("播放晴天好吗", "晴天"),
+            ("帮我放一首童年", "童年"),
+            ("我想听周杰伦的歌", "周杰伦"),
+            ("想听《晴天》", "晴天"),
+            ("播放忘了吧", "忘了吧"),
+            ("播放下一站天后", "下一站天后"),
+            ("放点轻松的音乐", "轻松的"),
+            ("换一首周杰伦的歌", "周杰伦"),
+            ("我想听周杰伦的歌，换一个", "周杰伦"),
+            ("换一首，周杰伦的", "周杰伦"),
+            ("换一首轻松点的", "轻松点的"),
+            ("帮我换成《晴天》", "晴天"),
+            ("换首邓紫棋的光年之外", "邓紫棋的光年之外"),
+            ("能不能放一首经典点的老歌", "经典点的老歌"),
+            ("播放国歌", "国歌"),
+            ("放一首儿歌", "儿歌"),
+        ] {
+            assert_eq!(music_command(text), Some((Play, song.into())), "{text}");
+        }
+        for text in "暂停了吗 音乐停了没有 换个音乐源是什么意思 换一首诗 换一个 放心吧 放松一下 我想听故事 我想听一下黄金的价格 \
+            我想听听你的意见 我想听这首歌的歌词 播放你之前推荐的那首歌 播放刚才说的歌 放首别的周杰伦的歌 不要换歌 下一站在哪里 \
+            上一首歌是谁唱的 下一首是什么歌 为什么不能换歌 \
+            这个接口不好用，换一个 换个话题 不喜欢这个城市，换一个 换成深色模式 暂停，然后告诉我天气 继续，刚才说到哪了 把这个换成蓝色 下台 上台 放下 别换歌 换一个 今天换了发型 我想换工作 切菜 切蛋糕 来一份外卖"
+            .split_whitespace()
+        {
+            assert_eq!(music_command(text), None, "{text}");
+        }
+        for text in "换电台 换台 换个台 换一个电台。 切换电台 换个频道 换到别的台 听别的电台 下一个台 下一台 下个频道 再换个台吧"
+            .split_whitespace()
+        {
+            assert_eq!(music_command(text), Some((Next, "radio".into())), "{text}");
+        }
+        for text in "上一个台 上一个电台 切回上一个台 换回刚才的台".split_whitespace() {
+            assert_eq!(music_command(text), Some((Previous, "radio".into())), "{text}");
+        }
+        for text in
+            "轻松的 适合下雨天听的 欢快点的音乐 轻快活泼的音乐 安静的歌 比较伤感的 轻松愉快的英文歌 节奏感强的歌曲 英文歌 经典点的老歌 \
+                 儿歌 英文 圣诞歌曲 流行音乐"
+                .split_whitespace()
+        {
+            assert!(is_mood(text), "{text}");
+        }
+        for text in "周杰伦 安静 安静的力量 温柔 温柔的慈悲 快乐崇拜 好听的歌手 浪漫手机 新娘 老男孩 国歌 经典咏流传"
+            .split_whitespace()
+        {
+            assert!(!is_mood(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_model_may_only_act_for_the_user() {
+        use MusicAction::*;
+        for (text, action) in [
+            ("这首不好听，放点轻松的。", Next),
+            ("怎么还是这首歌", Next),
+            ("怎么没播放？你不是帮我播放那首歌了吗？", Play),
+            ("我不喜欢这首", Next),
+            ("把刚才那首再放一遍", Previous),
+            ("不想听中文歌了，换一首", Next),
+            ("我不要听这种了，来点轻松的", Play),
+            ("给我整个嗨的", Play),
+            ("怎么都这么闷，给我整个欢快点的", Play),
+        ] {
+            assert!(music_action_supported(action, text) && !refuses(text), "{text}");
+        }
+        for text in [
+            "不要放歌",
+            "怎么播放音乐",
+            "为什么要播放广告",
+            "取消播放",
+            "我不想听歌",
+            "不用换歌了",
+            "别再切歌了",
+            "怎么换歌",
+            "怎么才能换一首歌",
+        ] {
+            assert!(refuses(text), "{text}");
+        }
+        assert!(!music_action_supported(Stop, "播放晴天"));
+        for (sentence, song) in [
+            ("正在播放郭顶的《凄美地》。", Some("郭顶 凄美地")),
+            ("正在为你播放圣诞歌曲《你最珍贵》，希望你喜欢", Some("你最珍贵")),
+            ("我重试《你最珍贵》。", Some("你最珍贵")),
+            ("给你挑一首李健的《贝加尔湖畔》吧。", Some("李健 贝加尔湖畔")),
+            ("节奏感强一点的，比如周杰伦的《最伟大的作品》，或者《千里之外》。", Some("周杰伦 最伟大的作品")),
+            ("那就换一首轻松点的，为您播放周杰伦的《听妈妈的话》。", Some("周杰伦 听妈妈的话")),
+            ("好的，为你切换到下一首。", None),
+        ] {
+            assert_eq!(named_song(sentence).as_deref(), song, "{sentence}");
+        }
     }
 
     #[test]

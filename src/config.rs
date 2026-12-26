@@ -11,6 +11,7 @@ use log::warn;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use crate::note4;
 use crate::paths::{self, Paths};
 use crate::prompts;
 use crate::remote::profiles;
@@ -20,20 +21,24 @@ use crate::urls;
 use crate::util::{self, Fail, Res, chars, input};
 
 /// Layout of the file. A later version that changes it can tell them apart.
-const VERSION: u64 = 3;
+const VERSION: u64 = 4;
 
 /// Models that accept a whole recording as part of a chat message.
 pub const MIMO_AUDIO_MODELS: [&str; 3] = ["mimo-v2.6-flash", "mimo-v2.6-pro", "mimo-v2.6-pro-ultraspeed"];
-/// Cards of the start page.
-pub const CARDS: [&str; 3] = ["assets", "weather", "music"];
-/// What a screen may show: the shared pages, its own ones, or a fixed page.
-pub const SHOWS: [&str; 6] = ["", "own", "clock", "weather", "assets", "music"];
+/// Cards of the start page. Others are `tool:` with one of the user's own
+/// interfaces.
+pub const CARDS: [&str; 4] = ["assets", "weather", "music", "calendar"];
+/// The start page has room for four, and leads to the others.
+pub const MAX_CARDS: usize = 8;
+/// What a screen may show beside the main one: the same as that, pages of its
+/// own, or always one page.
+pub const SHOWS: [&str; 7] = ["", "own", "clock", "weather", "assets", "music", "calendar"];
 /// Pages to return to after a while without input; empty stays where it is.
-pub const IDLE_PAGES: [&str; 5] = ["", "home", "clock", "weather", "assets"];
+pub const IDLE_PAGES: [&str; 6] = ["", "home", "clock", "weather", "assets", "calendar"];
 /// Places songs come from.
 pub const SOURCES: [&str; 6] = ["local", "server", "radio", "netease", "qq", "kugou"];
 /// Built-in abilities of the assistant that can be switched off.
-pub const TOOL_GROUPS: [&str; 4] = ["weather", "quotes", "music", "memory"];
+pub const TOOL_GROUPS: [&str; 5] = ["weather", "quotes", "music", "memory", "device"];
 pub const DEFAULT_CITY: &str = "上海";
 pub const MAX_REMOTES: usize = 8;
 pub const MAX_SCREENS: usize = 16;
@@ -42,7 +47,6 @@ pub const MAX_SCREENS: usize = 16;
 pub struct Tile {
     #[serde(rename = "type")]
     pub kind: String,
-    pub name: String,
 }
 
 /// A radio station or another endless stream.
@@ -71,17 +75,13 @@ pub struct Remote {
     /// Bluetooth address, or `input:` and the name of another input device.
     pub address: String,
     pub name: String,
-    pub model: String,
     /// Actions that differ from the usual ones.
     pub keys: BTreeMap<String, String>,
-    /// Actions for holding a key down.
-    pub hold: BTreeMap<String, String>,
 }
 
 impl Remote {
     pub fn new(address: &str, name: &str) -> Self {
-        let model = own(profiles::model_of(name));
-        Self { address: own(address), name: own(name), model, keys: BTreeMap::new(), hold: BTreeMap::new() }
+        Self { address: own(address), name: own(name), keys: BTreeMap::new() }
     }
 
     pub fn action(&self, key: &str) -> &str {
@@ -95,6 +95,63 @@ pub struct Screen {
     pub id: String,
     pub name: String,
     pub show: String,
+    #[serde(rename = "note4", skip_serializing_if = "Option::is_none")]
+    pub note: Option<Note>,
+}
+
+/// The kinds of screens, the best main screen first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    PaperS3,
+    Note4,
+    Browser,
+}
+
+impl Kind {
+    /// Browsers choose a name of their own; without one it is their address.
+    pub fn of(id: &str, note: bool) -> Self {
+        match id {
+            _ if note => Self::Note4,
+            _ if id.starts_with("web-") || id.starts_with("ip:") => Self::Browser,
+            _ => Self::PaperS3,
+        }
+    }
+}
+
+impl Screen {
+    pub fn new(id: &str) -> Self {
+        Self { id: own(id), name: String::new(), show: String::new(), note: None }
+    }
+
+    pub fn kind(&self) -> Kind {
+        Kind::of(&self.id, self.note.is_some())
+    }
+
+    /// Whether it always shows one page.
+    fn is_fixed(&self) -> bool {
+        !matches!(self.show.as_str(), "" | "own")
+    }
+}
+
+/// A Zectrix NOTE4 keeps its own firmware, so this program connects to it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Note {
+    /// Where it was last, with a port if that is not the usual one.
+    pub address: String,
+    /// Off after somebody left on the device, until somebody wants it again.
+    pub on: bool,
+    /// Answers to questions asked with it are heard there.
+    pub speak: bool,
+    /// Loudness of its speaker in percent.
+    pub volume: u8,
+}
+
+impl Note {
+    /// The settings of one that was just found.
+    pub fn at(address: &str) -> Self {
+        Self { address: own(address), on: true, speak: true, volume: 60 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -148,17 +205,22 @@ pub struct Config {
     pub music_sources: Vec<String>,
     pub music_server: MusicServer,
     pub stations: Vec<Link>,
+    /// The NOTE4 that plays the music, or empty for this computer.
+    pub music_screen: String,
     // Devices.
     pub remotes: Vec<Remote>,
     /// Use a paired voice remote that was never chosen by hand.
     pub find_remotes: bool,
     pub screens: Vec<Screen>,
+    /// The screen the user made the main one, see [`Config::main_screen`].
+    pub main_screen: String,
 }
 
 pub fn tile_name(kind: &str) -> &'static str {
     match kind {
         "assets" => "行情",
         "weather" => "天气",
+        "calendar" => "日历",
         _ => "音乐",
     }
 }
@@ -198,7 +260,7 @@ impl Config {
             memory_chars: 12000,
             tools: TOOL_GROUPS.map(own).to_vec(),
             tools_off: Vec::new(),
-            home: CARDS.iter().map(|k| Tile { kind: own(k), name: own(tile_name(k)) }).collect(),
+            home: CARDS[..3].iter().map(|k| Tile { kind: own(k) }).collect(),
             idle_page: own(""),
             idle_minutes: 10,
             cities: vec![own(DEFAULT_CITY)],
@@ -223,9 +285,11 @@ impl Config {
                 station("经典音乐广播", "https://ngcdn001.cnr.cn/live/dszs/index.m3u8"),
                 station("Groove Salad", "https://ice5.somafm.com/groovesalad-128-mp3"),
             ],
+            music_screen: own(""),
             remotes: Vec::new(),
             find_remotes: true,
             screens: Vec::new(),
+            main_screen: own(""),
         }
     }
 
@@ -262,6 +326,16 @@ impl Config {
     }
 
     fn read_services(&mut self, map: &Map<String, Value>) -> Res<()> {
+        self.read_providers(map)?;
+        self.read_online(map)?;
+        if self.asr_provider == "chat_model" && !MIMO_AUDIO_MODELS.contains(&self.online_model.as_str()) {
+            return input("沿用对话模型需要支持音频理解的 MiMo V2.6 模型。请切换模型或选择其他识别方式。");
+        }
+        self.read_assistant(map)
+    }
+
+    /// Where answers, words and voice come from.
+    fn read_providers(&mut self, map: &Map<String, Value>) -> Res<()> {
         let text = |field: &str, current: &str| -> Option<String> {
             match map.get(field) {
                 None => Some(own(current)),
@@ -277,9 +351,13 @@ impl Config {
         for role in ["asr", "tts"] {
             let field = format!("{role}_provider");
             let slot = if role == "asr" { &mut self.asr_provider } else { &mut self.tts_provider };
-            let source = text(&field, slot).unwrap_or_default();
+            let mut source = text(&field, slot).unwrap_or_default();
+            // A service that was offered up to 1.4.
+            if source == "muse" {
+                source = own("auto");
+            }
             let known = matches!(source.as_str(), "auto" | "local" | "chat" | "online")
-                || (role == "asr" && matches!(source.as_str(), "muse" | "chat_model"));
+                || (role == "asr" && source == "chat_model");
             if !known {
                 return input("请选择有效的语音服务。");
             }
@@ -293,6 +371,11 @@ impl Config {
             }
             *slot = source;
         }
+        Ok(())
+    }
+
+    /// Addresses and models of the online services.
+    fn read_online(&mut self, map: &Map<String, Value>) -> Res<()> {
         for (field, slot) in [
             ("online_base_url", &mut self.online_base_url),
             ("online_asr_base_url", &mut self.online_asr_base_url),
@@ -319,9 +402,11 @@ impl Config {
                 _ => return input("请填写在线 AI 的模型名和语音名称，每项最多 160 个字符。"),
             }
         }
-        if self.asr_provider == "chat_model" && !MIMO_AUDIO_MODELS.contains(&self.online_model.as_str()) {
-            return input("沿用对话模型需要支持音频理解的 MiMo V2.6 模型。请切换模型或选择其他识别方式。");
-        }
+        Ok(())
+    }
+
+    /// The prompt, the models of this computer, and the tools a model may use.
+    fn read_assistant(&mut self, map: &Map<String, Value>) -> Res<()> {
         for (field, slot, max) in [
             ("system_prompt", &mut self.system_prompt, 8000),
             ("text_model", &mut self.text_model, 160),
@@ -351,7 +436,8 @@ impl Config {
     fn read_voice(&mut self, map: &Map<String, Value>) -> Res<()> {
         if let Some(v) = map.get("voice_mode") {
             match v.as_str() {
-                Some(m @ ("standard" | "audio-direct" | "muse-transcribe")) => self.voice_mode = own(m),
+                Some(m @ ("standard" | "audio-direct")) => self.voice_mode = own(m),
+                Some("muse-transcribe") => self.voice_mode = own("standard"),
                 _ => return input("语音模式无效。"),
             }
         }
@@ -385,17 +471,14 @@ impl Config {
 
     fn read_pages(&mut self, map: &Map<String, Value>) -> Res<()> {
         if let Some(v) = map.get("home") {
-            let tiles = v.as_array().filter(|t| (1..=CARDS.len()).contains(&t.len()));
-            let Some(tiles) = tiles else { return input("首页至少留一张卡片。") };
+            let tiles = v.as_array().filter(|t| (1..=MAX_CARDS).contains(&t.len()));
+            let Some(tiles) = tiles else { return input(format!("首页需要一到 {MAX_CARDS} 张卡片。")) };
             let mut home: Vec<Tile> = Vec::new();
             for tile in tiles {
-                let kind = tile["type"].as_str().filter(|k| CARDS.contains(k) && !home.iter().any(|t| t.kind == *k));
+                let known = |k: &&str| CARDS.contains(k) || (k.starts_with(profiles::TOOL) && profiles::is_action(k));
+                let kind = tile["type"].as_str().filter(known).filter(|k| !home.iter().any(|t| t.kind == *k));
                 let Some(kind) = kind else { return input("首页的卡片无效或重复。") };
-                let name = tile.get("name").map_or(Some(""), Value::as_str).map(str::trim);
-                let Some(name) = name.filter(|n| chars(n) <= 12) else {
-                    return input("卡片名称最多十二个字。");
-                };
-                home.push(Tile { kind: own(kind), name: own(if name.is_empty() { tile_name(kind) } else { name }) });
+                home.push(Tile { kind: own(kind) });
             }
             self.home = home;
         }
@@ -526,10 +609,24 @@ impl Config {
                 if chars(name) > 20 {
                     return input("屏幕名称最多二十个字。");
                 }
-                screens.push(Screen { id: own(id), name: own(name), show: own(show) });
+                let note = item.get("note4").filter(|note| !note.is_null()).map(read_note).transpose()?;
+                screens.push(Screen { id: own(id), name: own(name), show: own(show), note });
             }
             self.screens = screens;
         }
+        // Whoever is chosen here has to be there, also after a change of the
+        // list.
+        let known = |id: &str| id.is_empty() || self.screen(id).is_some();
+        let plays = |id: &str| id.is_empty() || self.note(id).is_some();
+        let main = map.get("main_screen").map(|v| v.as_str().filter(|id| known(id)).map(own));
+        let music = map.get("music_screen").map(|v| v.as_str().filter(|id| plays(id)).map(own));
+        if main == Some(None) || music == Some(None) {
+            return input("没有这块屏幕，请重新选择。");
+        }
+        let kept = |id: &String, there: bool| if there { id.clone() } else { String::new() };
+        let main = main.flatten().unwrap_or_else(|| kept(&self.main_screen, known(&self.main_screen)));
+        let music = music.flatten().unwrap_or_else(|| kept(&self.music_screen, plays(&self.music_screen)));
+        (self.main_screen, self.music_screen) = (main, music);
         Ok(())
     }
 
@@ -549,7 +646,10 @@ impl Config {
                 return defaults;
             }
         };
-        let parsed = serde_json::from_slice::<Value>(&raw);
+        let mut parsed = serde_json::from_slice::<Value>(&raw);
+        if let Ok(value) = &mut parsed {
+            upgrade(value);
+        }
         if let Ok(value) = &parsed
             && let Ok(config) = defaults.with(value)
         {
@@ -585,8 +685,9 @@ impl Config {
     fn salvage(&self, map: &Map<String, Value>) -> (Self, Vec<String>) {
         let mut dropped = Vec::new();
         let mut config = self.clone();
-        // Speech sources depend on the chat provider and model, so read those first.
-        let first = ["ai_provider", "online_model"];
+        // Speech sources depend on the chat provider and model, and some
+        // choices on the list of screens, so read those first.
+        let first = ["ai_provider", "online_model", "screens"];
         let rest = map.keys().map(String::as_str).filter(|k| !first.contains(k));
         for key in first.into_iter().chain(rest) {
             let Some(value) = map.get(key) else { continue };
@@ -622,9 +723,6 @@ impl Config {
         if self.online_chat() && self.online_audio {
             return "chat";
         }
-        if role == Role::Asr && self.voice_mode == "muse-transcribe" {
-            return "muse";
-        }
         "local"
     }
 
@@ -658,10 +756,54 @@ impl Config {
         self.remotes.iter().find(|r| r.address == address)
     }
 
-    /// What a screen shows; one that was never set up follows the others.
     pub fn screen(&self, id: &str) -> Option<&Screen> {
         self.screens.iter().find(|s| s.id == id)
     }
+
+    /// The screen that remotes and the voice are for: the one the user chose,
+    /// or else a PaperS3. One that always shows the same page cannot be it.
+    pub fn main_screen(&self) -> Option<&Screen> {
+        let able = self.screens.iter().filter(|s| !s.is_fixed());
+        able.clone().find(|s| s.id == self.main_screen).or_else(|| able.min_by_key(|s| s.kind()))
+    }
+
+    /// What a screen shows, one of [`SHOWS`]. The main one is what others
+    /// follow.
+    pub fn shown_on(&self, id: &str) -> &str {
+        let main = self.main_screen().is_some_and(|s| s.id == id);
+        self.screen(id).filter(|_| !main).map_or("", |s| s.show.as_str())
+    }
+
+    /// The settings of a screen that is a NOTE4.
+    pub fn note(&self, id: &str) -> Option<&Note> {
+        self.screen(id)?.note.as_ref()
+    }
+
+    pub fn has_note(&self) -> bool {
+        self.screens.iter().any(|s| s.note.is_some())
+    }
+}
+
+/// Bring settings of an earlier version up to date.
+fn upgrade(value: &mut Value) {
+    if value["version"].as_u64().is_none_or(|version| version >= 4) {
+        return;
+    }
+    // Nobody could switch this group on or off yet.
+    if let Some(tools) = value.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.push(json!("device"));
+    }
+}
+
+fn read_note(item: &Value) -> Res<Note> {
+    let address = item["address"].as_str().unwrap_or("").trim();
+    if note4::address(address).is_none() {
+        return input("NOTE4 的地址须是局域网中的 IPv4 地址，例如 192.168.1.20。");
+    }
+    let volume = item.get("volume").map_or(Some(60), Value::as_u64).filter(|v| *v <= 100);
+    let volume = volume.ok_or_else(|| Fail::Input("NOTE4 的音量须为 0 到 100。".into()))?;
+    let on = |name: &str| item.get(name).is_none_or(|v| v == true);
+    Ok(Note { address: own(address), on: on("on"), speak: on("speak"), volume: volume as u8 })
 }
 
 fn read_remote(item: &Value) -> Res<Remote> {
@@ -674,10 +816,6 @@ fn read_remote(item: &Value) -> Res<Remote> {
     if chars(text("name")) > 60 {
         return input("遥控器的名称最多六十个字。");
     }
-    let model = if text("model").is_empty() { profiles::model_of(text("name")) } else { text("model") };
-    if !profiles::MODELS.iter().any(|m| m.id == model) {
-        return input("遥控器的型号无效。");
-    }
     let map = |name: &str| -> Res<BTreeMap<String, String>> {
         let Some(value) = item.get(name) else { return Ok(BTreeMap::new()) };
         let entries = value.as_object().filter(|m| m.len() <= 200);
@@ -686,7 +824,9 @@ fn read_remote(item: &Value) -> Res<Remote> {
             .iter()
             .map(|(key, action)| {
                 let named = key.starts_with("KEY_") || key.starts_with("BTN_");
-                let action = action.as_str().filter(|a| profiles::is_action(a));
+                // Up to 1.4 the TV key had an action of its own.
+                let action = action.as_str().map(|a| if a == "tv" { "open_music" } else { a });
+                let action = action.filter(|a| profiles::is_action(a));
                 match action.filter(|_| named && key.len() <= 40) {
                     Some(action) => Ok((key.clone(), own(action))),
                     None => input("按键设置无效。"),
@@ -694,11 +834,10 @@ fn read_remote(item: &Value) -> Res<Remote> {
             })
             .collect()
     };
-    let (mut keys, mut hold) = (map("keys")?, map("hold")?);
+    let mut keys = map("keys")?;
     // Only differences are kept, so that better defaults reach everybody.
     keys.retain(|key, action| profiles::usual(key) != action);
-    hold.retain(|_, action| action != "none");
-    Ok(Remote { address, name: own(text("name")), model: own(model), keys, hold })
+    Ok(Remote { address, name: own(text("name")), keys })
 }
 
 /// A hardware address in small letters, or `ip:` and an address.
@@ -781,6 +920,93 @@ fn number(map: &Map<String, Value>, field: &str, low: u64, high: u64, message: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_needs_an_address_in_this_network() {
+        let with = |note: Value| {
+            Config::defaults().with(&json!({"screens": [{"id": "dcb4d9abcdef", "show": "own", "note4": note}]}))
+        };
+        let c = with(json!({"address": " 192.168.1.20 "})).unwrap();
+        let note = c.note("dcb4d9abcdef").unwrap();
+        assert_eq!((note.address.as_str(), note.on, note.speak, note.volume), ("192.168.1.20", true, true, 60));
+        assert!(c.has_note() && c.with(&json!({"screens": json!(c.screens)})).unwrap() == c);
+        assert!(!with(Value::Null).unwrap().has_note());
+        for bad in [
+            json!({}),
+            json!({"address": "8.8.8.8"}),
+            json!({"address": "note4.local"}),
+            json!({"address": "10.0.0.5", "volume": 101}),
+        ] {
+            assert!(with(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_start_page_has_cards_of_every_kind() {
+        let home = |kinds: &[&str]| {
+            let cards: Vec<Value> = kinds.iter().map(|kind| json!({"type": kind, "name": "以前的名称"})).collect();
+            let config = Config::defaults().with(&json!({"home": cards}))?;
+            Ok::<_, Fail>(config.home.iter().map(|tile| tile.kind.clone()).collect::<Vec<_>>())
+        };
+        let all = ["weather", "tool:8f0e1a2b3c4d", "calendar", "music", "assets", "tool:x-1"];
+        assert_eq!(home(&all).unwrap(), all);
+        assert_eq!(json!(Config::defaults().home), json!([{"type": "assets"}, {"type": "weather"}, {"type": "music"}]));
+        let many: Vec<String> = (0..9).map(|i| format!("tool:{i}")).collect();
+        assert!(home(&many.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
+        for bad in [&[][..], &["music", "music"], &["tool:"], &["tool:a/b"], &["clock"]] {
+            assert!(home(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn older_settings_get_the_new_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(Some(dir.path().into()));
+        let load = |text: Value| {
+            fs::write(paths.config(), text.to_string()).unwrap();
+            Config::load(&paths).tools
+        };
+        assert_eq!(load(json!({"version": 3, "tools": ["music"]})), ["music", "device"]);
+        assert_eq!(load(json!({"version": 4, "tools": ["music"]})), ["music"]);
+        assert_eq!(load(json!({"version": 3})).len(), TOOL_GROUPS.len());
+    }
+
+    #[test]
+    fn a_service_that_is_gone_does_not_cost_the_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(Some(dir.path().into()));
+        let gone = json!({"version": 4, "asr_provider": "muse", "tts_provider": "muse", "voice_mode": "muse-transcribe",
+            "online_model": "deepseek-flash", "cities": ["昆山"]});
+        fs::write(paths.config(), gone.to_string()).unwrap();
+        let c = Config::load(&paths);
+        assert_eq!([&c.asr_provider, &c.tts_provider, &c.voice_mode], ["auto", "auto", "standard"]);
+        assert_eq!((c.online_model.as_str(), &c.cities[..]), ("deepseek-flash", &["昆山".to_string()][..]));
+    }
+
+    #[test]
+    fn a_papers3_is_the_main_screen_unless_the_user_chose_another() {
+        let note = json!({"address": "192.168.1.20"});
+        let screens = json!([{"id": "web-0a1b2c3d"}, {"id": "dcb4d9abcdef", "show": "own", "note4": note},
+            {"id": "e8f60a123456", "show": "own"}]);
+        let c = Config::defaults().with(&json!({"screens": screens})).unwrap();
+        let main = |c: &Config| c.main_screen().map(|s| s.id.clone()).unwrap_or_default();
+        assert_eq!(main(&c), "e8f60a123456");
+        let shown = |c: &Config| ["web-0a1b2c3d", "dcb4d9abcdef", "e8f60a123456"].map(|id| own(c.shown_on(id)));
+        assert_eq!(shown(&c), ["", "own", ""], "the main one is what the others follow");
+        let c = c.with(&json!({"main_screen": "dcb4d9abcdef", "music_screen": "dcb4d9abcdef"})).unwrap();
+        assert_eq!((main(&c).as_str(), shown(&c)), ("dcb4d9abcdef", [own(""), own(""), own("own")]));
+        // One that always shows the same cannot be led.
+        let fixed = json!([{"id": "e8f60a123456", "show": "clock"}, {"id": "web-0a1b2c3d", "show": "own"}]);
+        let c = c.with(&json!({"screens": fixed})).unwrap();
+        assert_eq!((main(&c).as_str(), c.main_screen.as_str(), c.music_screen.as_str()), ("web-0a1b2c3d", "", ""));
+        let c = c.with(&json!({"screens": [{"id": "e8f60a123456", "show": "clock"}]})).unwrap();
+        assert_eq!((main(&c).as_str(), c.shown_on("e8f60a123456")), ("", "clock"));
+        for bad in
+            [json!({"main_screen": "nobody"}), json!({"music_screen": "e8f60a123456"}), json!({"main_screen": 1})]
+        {
+            assert!(c.with(&bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn models_fit_the_service_they_are_used_with() {

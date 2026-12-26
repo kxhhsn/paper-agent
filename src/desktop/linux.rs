@@ -87,10 +87,18 @@ async fn serve(app: Arc<App>, mode: Mode, mut requests: UnboundedReceiver<Reques
     }
     let mut window: Option<Window> = None;
     let mut versions = app.core.versions();
+    // The tray changes rarely; spare it the frequent updates.
+    let mut due: Option<tokio::time::Instant> = None;
     loop {
         let closed = async {
             match &mut window {
                 Some(window) => drop(window.process.wait().await),
+                None => std::future::pending().await,
+            }
+        };
+        let settled = async {
+            match due {
+                Some(at) => tokio::time::sleep_until(at).await,
                 None => std::future::pending().await,
             }
         };
@@ -126,12 +134,14 @@ async fn serve(app: Arc<App>, mode: Mode, mut requests: UnboundedReceiver<Reques
                 Some(Request::Quit) | None => return,
             },
             _ = closed => window = None,
-            changed = versions.changed(), if tray.is_some() => {
+            changed = versions.changed(), if tray.is_some() && due.is_none() => {
                 if changed.is_err() {
                     return;
                 }
-                // The tray changes rarely; spare it the frequent updates.
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                due = Some(tokio::time::Instant::now() + Duration::from_millis(500));
+            }
+            () = settled => {
+                due = None;
                 versions.borrow_and_update();
                 let status = app.core.summary();
                 if status != shown && let Some(tray) = &tray {

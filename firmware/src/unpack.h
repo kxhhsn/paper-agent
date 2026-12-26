@@ -19,6 +19,13 @@ using tinfl_decompressor = lgfx_tinfl_decompressor;
 
 #include "picture.h"
 
+// Unpack something that is there as a whole. Returns its size, or 0.
+inline size_t unpackAll(tinfl_decompressor *inflater, const uint8_t *data, size_t size, uint8_t *to, size_t room) {
+  tinfl_init(inflater);
+  const auto status = tinfl_decompress(inflater, data, &size, to, to, &room, TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+  return status == TINFL_STATUS_DONE ? room : 0;
+}
+
 class Unpacker {
  public:
   // Earlier bytes a zlib stream may repeat.

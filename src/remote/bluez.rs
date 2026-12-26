@@ -57,7 +57,12 @@ async fn objects(bus: &Connection) -> zbus::Result<Objects> {
 }
 
 pub async fn paired() -> Res<Vec<Paired>> {
-    let failed = |_| Fail::Service("无法读取蓝牙设备，请确认系统蓝牙已打开。".into());
+    let failed = |e: zbus::Error| {
+        // Computers without a desktop often have no Bluetooth service at all.
+        let none = matches!(&e, zbus::Error::MethodError(name, ..) if name.ends_with("ServiceUnknown"));
+        let missing = "系统中没有蓝牙服务。使用蓝牙遥控器需要蓝牙适配器与 BlueZ（bluez 软件包）。";
+        Fail::Service(if none { missing } else { "无法读取蓝牙设备，请确认系统蓝牙已打开。" }.into())
+    };
     let bus = Connection::system().await.map_err(failed)?;
     let mut found: Vec<Paired> = timeout(Duration::from_secs(5), objects(&bus))
         .await

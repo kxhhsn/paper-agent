@@ -115,12 +115,13 @@ static void sequences() {
     device.shown.shownGray = device.shown.gray;
     before = page;
     known = true;
-    // Something else is drawn over a part, and goes again.
+    // The device shows a page of its own for a while.
     if (roll(0, 9) == 0) {
-      const Rect sign = {roll(300, 900), 0, 60, 48};
-      for (int y = 0; y < sign.h; ++y) memset(&device.frame[y * FRAME_ROW + sign.x / 2], 0, sign.w / 2);
-      if (device.shown.restore(sign)) assert(device.frame == now);
-      else { assert(sign.touches(page.gray)); device.shown.forget(); known = false; }
+      Page own;
+      for (int i = 0; i < 9; ++i) own.block(roll(0, 800), roll(0, 400), roll(1, 160), roll(1, 140), true);
+      device.shown.take(own.plane.data());
+      assert(device.shown.complete() && device.shown.gray.empty() && device.frame == own.frame());
+      known = false;
     }
     // A picture stops halfway. After that only a complete one helps.
     if (roll(0, 9) == 0) {

@@ -111,7 +111,7 @@ fn moment(text: &str, zone: &TimeZone) -> Option<Timestamp> {
 }
 
 fn stamp(time: Option<Timestamp>) -> String {
-    let local = |t: Timestamp| t.to_zoned_datetime(TimeZone::system()).strftime("%m-%d %H:%M").to_string();
+    let local = |t: Timestamp| t.to_zoned_datetime(crate::localtime::zone()).strftime("%m-%d %H:%M").to_string();
     time.map(local).unwrap_or_default()
 }
 

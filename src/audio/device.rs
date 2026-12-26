@@ -13,12 +13,16 @@ use log::{debug, warn};
 use tokio::sync::{oneshot, watch};
 
 use super::convert::Converter;
-use super::{Feed, Speaker, Spec, Use, VolumeKey};
+use super::{Feed, Speaker, Spec, Use, VolumeKey, step};
 use crate::render::scene::Volume;
 use crate::util::{Fail, Res};
 
 #[derive(Default)]
 pub struct Server;
+
+/// These systems do not let a program record what another one plays.
+pub const QUIET: &str = "";
+pub struct Recording;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum End {
@@ -104,6 +108,16 @@ fn play(
 }
 
 impl Server {
+    pub async fn record(&self, _: Spec, _: Arc<Feed>) -> Res<Recording> {
+        crate::util::platform("在这个系统上，网页音源只能由电脑播放。请在“音乐”页改为“电脑”。")
+    }
+
+    pub async fn route(&self, _: &str) -> Res<()> {
+        Ok(())
+    }
+
+    pub async fn close(&self) {}
+
     pub async fn open(&self, spec: Spec, target: &str, _: Use, feed: Arc<Feed>) -> Res<Stream> {
         let shared = Arc::new(Shared::default());
         let (end, done) = watch::channel(End::Playing);
@@ -182,16 +196,6 @@ impl Stream {
     }
 }
 
-/// Five per cent steps on whole multiples of five.
-fn step(level: f64, muted: bool, key: VolumeKey) -> (f64, bool) {
-    let round = |v: f64| (v * 20.0).round() / 20.0;
-    match key {
-        VolumeKey::Up => (round(level + 0.05).min(1.0), muted),
-        VolumeKey::Down => (round(level - 0.05).max(0.0), muted),
-        VolumeKey::Mute => (level, !muted),
-    }
-}
-
 #[cfg(windows)]
 mod system {
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
@@ -210,9 +214,8 @@ mod system {
             let control: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
             let level = control.GetMasterVolumeLevelScalar().ok()? as f64;
             let (level, muted) = step(level, control.GetMute().ok()?.as_bool(), key);
-            if key == VolumeKey::Mute {
+            if key != VolumeKey::Keep {
                 control.SetMute(muted, std::ptr::null()).ok()?;
-            } else {
                 control.SetMasterVolumeLevelScalar(level as f32, std::ptr::null()).ok()?;
             }
             Some(Volume { percent: (level * 100.0).round() as u32, muted })
@@ -239,24 +242,9 @@ mod system {
         // Some outputs, for example HDMI, have no volume of their own.
         let (level, muted) = step(level.trim().parse::<f64>().ok()? / 100.0, muted.trim() == "true", key);
         let percent = (level * 100.0).round() as u32;
-        if key == VolumeKey::Mute {
-            ask(&format!("set volume output muted {muted}"))?;
-        } else {
-            ask(&format!("set volume output volume {percent}"))?;
+        if key != VolumeKey::Keep {
+            ask(&format!("set volume output volume {percent}\nset volume output muted {muted}"))?;
         }
         Some(Volume { percent, muted })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn volume_moves_in_fives() {
-        assert_eq!(step(0.52, false, VolumeKey::Up), (0.55, false));
-        assert_eq!(step(0.98, true, VolumeKey::Up), (1.0, true));
-        assert_eq!(step(0.03, false, VolumeKey::Down), (0.0, false));
-        assert_eq!(step(0.5, false, VolumeKey::Mute), (0.5, true));
     }
 }

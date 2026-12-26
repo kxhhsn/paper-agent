@@ -8,6 +8,7 @@ use common::{Bench, REMOTE, last_reply, speech};
 use paper_agent::remote::Signal;
 use paper_agent::remote::atvv::Event;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn local(extra: Value) -> Value {
     let mut config =
@@ -83,11 +84,89 @@ async fn explicit_commands_need_no_model() {
     assert_eq!(b.core.memory.all().unwrap().facts, ["我的车停在三楼"]);
 }
 
+/// What a user once asked and got no answer to.
+#[tokio::test]
+async fn wishes_about_the_device_are_carried_out() {
+    let quote = |symbol: &str, name: &str, price: f64| json!({"symbol": symbol, "name": name, "price": price});
+    let b = Bench::new(local(json!({"cities": ["上海", "北京"]}))).await;
+    b.mock.quotes(json!([quote("sh000001", "上证指数", 3935.49), quote("btc", "比特币", 87648.06)]));
+    let page = async || b.api("GET", "/api/state", Value::Null).await.1["page"].as_str().unwrap().to_string();
+    let picture = async || b.request("GET", "/api/preview.png?screen=", Value::Null, "127.0.0.1", &[]).await.2;
+    for (words, answer, shown) in [
+        ("屏幕进入锁屏状态。", "好的，已显示时钟。", "clock"),
+        ("打开行情页面并调到比特币页面。", "好的，已打开比特币的行情。", "assets"),
+        ("嗯，屏幕看一下上证指数。", "上证指数最新报价 3935.49。", "assets"),
+        ("切换到北京的天气", "好的，已打开北京的天气。", "weather"),
+        ("打开日历", "好的，已打开日历。", "calendar"),
+        ("打开天气页面", "好的，已打开天气页面。", "weather"),
+        ("音量调到30", "音量 30%。", "weather"),
+        (
+            "电台有几个频道",
+            "收藏了 4 个电台：中国之声、音乐之声、经典音乐广播、Groove Salad。说“播放”加电台名就可以收听。",
+            "weather",
+        ),
+        ("在 NOTE4 上播放", "还没有添加 NOTE4，可以在控制页面的“屏幕”中搜索并添加。", "weather"),
+    ] {
+        let before = picture().await;
+        let seen = b.say(words).await;
+        assert_eq!((last_reply(&seen), page().await.as_str()), (answer, shown), "{words}");
+        assert!(shown == "weather" || picture().await != before, "{words}");
+    }
+    assert!(b.mock.asked("/api/chat").is_empty(), "none of this needs a model");
+
+    // Everything else is up to the model, which has the same abilities.
+    b.mock.call_tool("paper_show_page", json!({"page": "quotes", "name": "比特币"}));
+    assert_eq!(last_reply(&b.say("我想瞧瞧比特币现在啥样").await), "好的，已打开比特币的行情。");
+    b.mock.call_tool("paper_data_source", json!({"kind": "weather", "name": "next"}));
+    assert_eq!(last_reply(&b.say("把信息源换一个").await), "天气的数据来源已改为挪威气象局 MET。");
+    assert_eq!(b.core.config().weather_source, "met-norway");
+    b.mock.call_tool("paper_show_page", json!({"page": "weather", "name": "火星"}));
+    b.mock.reply("屏幕上没有火星，只有上海和北京。");
+    b.say("帮我在屏幕上找找火星").await;
+    let asked = b.mock.asked("/api/chat");
+    let result = asked.last().unwrap().json()["messages"].as_array().unwrap().last().unwrap().clone();
+    assert!(result["content"].as_str().unwrap().contains("现有：上海、北京"), "{result}");
+    // It knows what it is and what there is.
+    let system = asked[0].json()["messages"][0]["content"].as_str().unwrap().to_string();
+    for part in ["当前对话模型：lfm3:latest", "屏幕上的城市：上海、北京", "收藏的电台：中国之声"]
+    {
+        assert!(system.contains(part), "{part}: {system}");
+    }
+    // A model may not make it loud out of the blue.
+    b.mock.call_tool("paper_volume", json!({"change": "up"}));
+    b.mock.reply("今天过得不错。");
+    b.say("今天过得怎么样").await;
+    let asked = b.mock.asked("/api/chat");
+    let result = asked.last().unwrap().json()["messages"].as_array().unwrap().last().unwrap().clone();
+    assert!(result["content"].as_str().unwrap().contains("没有要求这样做"), "{result}");
+}
+
+#[tokio::test]
+async fn a_model_that_says_nothing_is_asked_again() {
+    let b = Bench::new(local(json!({}))).await;
+    b.mock.reply("[Empty]");
+    b.mock.reply("这个我做不到，因为没有合适的工具。");
+    let seen = b.say("帮我订一张电影票").await;
+    assert_eq!(last_reply(&seen), "这个我做不到，因为没有合适的工具。");
+    assert!(!b.mock.spoken().iter().any(|s| s.contains("Empty")));
+    b.mock.reply("[Empty]");
+    b.mock.reply("");
+    let seen = b.say("没有成功").await;
+    assert_eq!(last_reply(&seen), "抱歉，对话模型没有给出回答，请换个说法再试一次。");
+    // That is no example to learn from, so it is not told as words of the model.
+    let turns = b.core.memory.all().unwrap().turns;
+    assert_eq!(turns.iter().map(|t| t.done).collect::<Vec<_>>(), [false, true]);
+    b.mock.reply("好的。");
+    b.say("那算了吧").await;
+    let messages = b.mock.asked("/api/chat").last().unwrap().json()["messages"].as_array().unwrap().clone();
+    assert_eq!(messages.len(), 4, "{messages:?}");
+}
+
 #[tokio::test]
 async fn an_own_tool_acts_once_and_its_receipt_is_spoken() {
     let b = Bench::new(local(json!({"tools": ["music", "quotes"]}))).await;
     b.mock.call_tool("paper_music_control", json!({"action": "pause"}));
-    let seen = b.say("把歌停一下").await;
+    let seen = b.say("歌先停停，我接个电话").await;
     assert_eq!(last_reply(&seen), "现在没有播放音乐。");
     let requests = b.mock.asked("/api/chat");
     assert_eq!(requests.len(), 1, "the receipt needs no summary");
@@ -97,7 +176,8 @@ async fn an_own_tool_acts_once_and_its_receipt_is_spoken() {
         .iter()
         .map(|t| t["function"]["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(names, ["paper_music_status", "paper_music_control", "paper_quote", "paper_quote_history"]);
+    let expected = ["music_status", "music_control", "music_list", "quote", "quote_history"];
+    assert_eq!(names, expected.map(|name| format!("paper_{name}")));
 
     // A model may not turn an unrelated sentence into an action.
     b.mock.call_tool("paper_music_control", json!({"action": "stop"}));
@@ -157,7 +237,7 @@ async fn a_model_in_circles_has_to_answer_in_the_end() {
         b.mock.call_tool("paper_music_control", json!({"action": "play", "query": format!("歌{i}")}));
     }
     b.mock.reply("没有找到合适的歌。");
-    let seen = b.say("放一首适合下雨天听的歌").await;
+    let seen = b.say("想听那首讲下雨的歌").await;
     assert_eq!(last_reply(&seen), "没有找到合适的歌。");
     let requests = b.mock.asked("/api/chat");
     assert_eq!(requests.len(), 5);
@@ -286,7 +366,7 @@ async fn silence_is_not_sent_to_anybody() {
     let b = Bench::new(local(json!({}))).await;
     b.core.on_signal(REMOTE, Signal::Voice(Event::Started));
     b.core.on_signal(REMOTE, Signal::Voice(Event::Complete(vec![0; 64_000])));
-    assert_eq!(last_reply(&b.watch().await), "没有听到声音，请按住语音键，对着遥控器再说一次。");
+    assert_eq!(last_reply(&b.watch().await), "没有听到声音。请按住按键，在提示出现后说话，说完再松开。");
     assert!(b.mock.asked("/v1/audio/transcriptions").is_empty());
 }
 
@@ -339,8 +419,12 @@ async fn a_new_question_interrupts_the_answer() {
     b.mock.reply("好的，换一个话题。");
     let seen = b.say("换个话题").await;
     assert_eq!(last_reply(&seen), "好的，换一个话题。");
+    // Whoever interrupts an answer often corrects it, so it is remembered too.
     let turns = b.core.memory.all().unwrap().turns;
-    assert_eq!((turns.len(), turns[0].transcript.as_str()), (1, "换个话题"), "an interrupted answer is not remembered");
+    let said: Vec<(&str, &str, bool)> =
+        turns.iter().map(|t| (t.transcript.as_str(), t.reply.as_str(), t.done)).collect();
+    let cut = "这是一个很长的回答，需要说很久很久才能全部说完…";
+    assert_eq!(said, [("讲个故事", cut, false), ("换个话题", "好的，换一个话题。", false)]);
     // Releasing the key without a word ends the conversation.
     b.core.on_signal(REMOTE, Signal::Voice(Event::Started));
     assert_eq!(b.core.conversation().unwrap().title, "正在听");
@@ -368,7 +452,11 @@ async fn captions_follow_the_speech() {
 
 /// Three songs of two artists, each as long as `seconds`.
 fn songs(folder: &std::path::Path, seconds: usize) {
-    for name in ["甲乙 - 清晨", "甲乙 - 傍晚", "丙丁 - 远山"] {
+    quiet_songs(folder, seconds, &["甲乙 - 清晨", "甲乙 - 傍晚", "丙丁 - 远山"]);
+}
+
+fn quiet_songs(folder: &std::path::Path, seconds: usize, names: &[&str]) {
+    for name in names {
         let size = seconds * 8000;
         let mut data = Vec::from(*b"RIFF");
         data.extend((36 + size as u32).to_le_bytes());
@@ -417,6 +505,386 @@ async fn asking_for_an_artist_plays_all_of_it() {
     b.core.action("", "music_random", false).await.unwrap();
     let now = b.core.player.snapshot();
     assert_eq!((now.place, now.count, now.playing), (1, 3, true));
+}
+
+/// What once went wrong while music played: the answer was “正在播放…”, and the
+/// old song went on. A model had read such answers as its own words.
+#[tokio::test]
+async fn another_song_is_played_and_not_only_talked_about() {
+    let folder = tempfile::tempdir().unwrap();
+    songs(folder.path(), 200);
+    let settings = json!({"music_dir": folder.path(), "music_sources": ["local"], "tools": ["music", "weather"]});
+    let b = Bench::in_real_time(local(settings)).await;
+    let now = || b.core.player.snapshot();
+    b.say("播放本地音乐").await;
+    let mut before = now().title;
+    // Many ways to say it, none of which needs a model.
+    for words in ["换一首歌。", "下一首歌。", "嗯，再换一首", "这首不好听，换一首。", "切换歌曲"]
+    {
+        let answer = last_reply(&b.say(words).await).to_string();
+        let title = now().title;
+        assert!(title != before && answer.contains(&title) && now().playing, "{words}: {answer}, {title}");
+        before = title;
+    }
+    assert!(b.mock.asked("/api/chat").is_empty());
+
+    // Other words are for the model. It reads what happened as facts.
+    b.mock.call_tool("paper_music_control", json!({"action": "next"}));
+    b.say("这个听得我想睡觉，来个不一样的").await;
+    assert!(now().title != before);
+    assert_eq!(b.mock.asked("steps").len(), 1, "it was asked for steps first, and made none");
+    let messages = b.mock.asked("/api/chat")[0].json()["messages"].as_array().unwrap().clone();
+    assert_eq!(messages.len(), 2, "no earlier answer is a word of the model: {messages:?}");
+    let question = messages[1]["content"].as_str().unwrap();
+    assert!(question.contains("“切换歌曲”→正在播放"), "{question}");
+    assert!(question.contains("（音乐现在的状态：正在播放"), "{question}");
+    assert!(question.contains(&format!("的《{before}》，本地")), "{question}");
+
+    // One that only says so is told to do it, and nobody hears the claim.
+    before = now().title;
+    b.mock.reply("好的。正在为你播放周杰伦的《晴天》，希望你喜欢。");
+    b.mock.call_tool("paper_music_control", json!({"action": "next"}));
+    let answer = last_reply(&b.say("像是冬天的风，给我来点有阳光的").await).to_string();
+    assert!(now().title != before && answer.contains(&now().title), "{answer}");
+    assert!(!b.mock.spoken().iter().any(|said| said.contains("晴天")), "{:?}", b.mock.spoken());
+    let last = b.mock.asked("/api/chat").last().unwrap().json()["messages"].as_array().unwrap().clone();
+    assert!(last.last().unwrap()["content"].as_str().unwrap().contains("没有调用工具"));
+
+    // If it does not learn, its words are carried out, or it is said that nothing was done.
+    let other = if now().title == "远山" { "清晨" } else { "远山" };
+    b.mock.reply(&format!("正在播放《{other}》。"));
+    b.mock.reply(&format!("正在播放《{other}》。"));
+    b.say("放那首讲风景的歌来听听").await;
+    assert_eq!((now().title.as_str(), now().playing), (other, true));
+    b.mock.reply("好的，已经为你播放。");
+    b.mock.reply("已经开始播放了。");
+    let answer = last_reply(&b.say("放那首唱大海的").await).to_string();
+    assert!(answer.starts_with("抱歉，这次没有操作成功"), "{answer}");
+    // Agreeing to an offer is a wish as well.
+    b.mock.reply("要不要为你换到别的音源，听点轻快的？");
+    b.say("你有什么好主意").await;
+    let before = now().title;
+    b.mock.reply("好的，已经为你切换了。");
+    b.mock.call_tool("paper_music_control", json!({"action": "next"}));
+    b.say("好主意").await;
+    assert!(now().title != before);
+    // A vague wish gets some music, and hears which.
+    let before = now().title;
+    b.mock.reply("好的，为你播放一首老歌。");
+    b.mock.reply("好的，为你播放一首老歌。");
+    let answer = last_reply(&b.say("能不能给我放点有年代感的").await).to_string();
+    assert!(now().title != before && answer.contains(&now().title), "{answer}");
+    // Failures are no examples either.
+    let turns = b.core.memory.all().unwrap().turns;
+    assert!(turns.iter().all(|turn| turn.done || !turn.reply.contains("没有操作成功")));
+}
+
+/// The same with a service, and with a model that listens itself.
+#[tokio::test]
+async fn no_kind_of_model_can_only_claim_to_play() {
+    let folder = tempfile::tempdir().unwrap();
+    songs(folder.path(), 200);
+    let music = json!({"music_dir": folder.path(), "music_sources": ["local"], "tools": ["music"]});
+    let claim = "好的，正在为你播放周杰伦的《晴天》。";
+
+    let b = Bench::in_real_time(online(music.clone())).await;
+    b.say("播放远山").await;
+    b.mock.reply_with(json!({"content": claim, "reasoning_content": "随便说一首"}));
+    b.mock.call_tool("paper_music_control", json!({"action": "play", "query": "清晨"}));
+    assert_eq!(last_reply(&b.say("像是冬天的风，给我来点有阳光的").await), "正在播放甲乙的《清晨》。");
+    assert_eq!(b.core.player.snapshot().title, "清晨");
+    let requests = b.mock.asked("/v1/chat/completions");
+    let messages = requests[1].json()["messages"].as_array().unwrap().clone();
+    let roles: Vec<&str> = messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "user"]);
+    assert_eq!(messages[2]["content"], claim);
+    // What was done is told with the next question, but not as words of the model.
+    b.mock.reply("不客气。");
+    b.say("谢谢你，这首好多了").await;
+    let messages = b.mock.asked("/v1/chat/completions")[2].json()["messages"].as_array().unwrap().clone();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[1]["content"].as_str().unwrap().contains("→正在播放甲乙的《清晨》"), "{}", messages[1]);
+
+    let mut listening = music;
+    listening["voice_mode"] = json!("audio-direct");
+    let b = Bench::in_real_time(local(listening)).await;
+    let heard = json!({"transcript": "像是冬天的风，给我来点有阳光的", "reply": claim, "tool": null});
+    b.mock.reply(&heard.to_string());
+    b.mock.call_tool("paper_music_control", json!({"action": "play", "query": "清晨"}));
+    assert_eq!(last_reply(&b.say("(unused)").await), "正在播放甲乙的《清晨》。");
+    assert_eq!(b.core.player.snapshot().title, "清晨");
+}
+
+#[tokio::test]
+async fn another_song_can_always_be_had() {
+    let folder = tempfile::tempdir().unwrap();
+    songs(folder.path(), 200);
+    let settings = json!({"music_dir": folder.path(), "music_sources": ["local"]});
+    let b = Bench::in_real_time(local(settings)).await;
+    let now = || b.core.player.snapshot();
+    b.say("播放甲乙的歌").await;
+    assert_eq!((now().place, now().count), (1, 2));
+    b.say("换一首歌").await;
+    assert_eq!((now().place, now().count), (2, 2));
+    b.say("上一首歌").await;
+    assert_eq!((now().place, now().count), (1, 2));
+    b.say("下一首歌").await;
+    // The list is at its end, but the user wants another one.
+    b.say("换一首歌").await;
+    assert!(now().playing && now().count == 3, "{:?}", now());
+    // For somebody who presses a key it is the same.
+    b.say("播放甲乙的歌").await;
+    for (place, count) in [(2, 2), (1, 3)] {
+        b.core.action("", "music_next", false).await.unwrap();
+        assert_eq!((now().place, now().count, now().playing), (place, count, true));
+    }
+    // After a stop as well.
+    b.say("关闭音乐").await;
+    assert!(b.core.player.is_idle());
+    b.say("下一首歌").await;
+    assert!(now().playing);
+    assert!(b.mock.asked("/api/chat").is_empty());
+}
+
+/// A talk that went wrong on the user's device: the model spoke about songs
+/// instead of playing them, or offered one, and was corrected in vain.
+#[tokio::test]
+async fn wishes_end_in_music_and_not_in_words() {
+    let folder = tempfile::tempdir().unwrap();
+    let names = ["周杰伦 - 晴天", "陈奕迅 - 十年", "Delacey - Dream It Possible", "Vexento - Trippy Love"];
+    quiet_songs(folder.path(), 200, &names);
+    let settings = json!({"music_dir": folder.path(), "music_sources": ["local"], "tools": ["music"]});
+    let b = Bench::in_real_time(local(settings)).await;
+    let now = || b.core.player.snapshot();
+    let mut before = String::new();
+    for words in [
+        "放一首音乐。",
+        "换一首中文歌。",
+        "不是，我说的随便一首歌。",
+        "那你从本地音乐里面随便播放一首英文歌",
+        // They only mean songs while one plays, and are often misheard.
+        "换一个",
+        "太难听了",
+        "欢歌。",
+    ] {
+        let answer = last_reply(&b.say(words).await).to_string();
+        let title = now().title;
+        assert!(title != before && answer.contains(&title) && now().playing, "{words}: {answer}");
+        let chinese = title.contains(['晴', '十']);
+        assert!(!words.contains("中文") || chinese, "{words}: {title}");
+        assert!(!words.contains("英文") || !chinese, "{words}: {title}");
+        before = title;
+    }
+    assert!(b.mock.asked("/api/chat").is_empty() && b.mock.asked("steps").is_empty(), "none of this needs a model");
+
+    // Whatever else is said, the model only writes down what is to be done.
+    b.mock.steps(json!([{"do": "play", "song": "十年", "artist": "陈奕迅"}]));
+    assert_eq!(last_reply(&b.say("还是要刚才那个陈奕迅的吧").await), "正在播放陈奕迅的《十年》。");
+    let asked = b.mock.asked("steps")[0].json()["messages"][1]["content"].as_str().unwrap().to_string();
+    assert!(
+        asked.contains("用户：欢歌。\n回答：正在播放") && asked.ends_with("用户现在说：还是要刚才那个陈奕迅的吧"),
+        "{asked}"
+    );
+    // Of several it plays the first one there is.
+    b.mock.steps(
+        json!([{"do": "play", "song": "没有的歌"}, {"do": "play", "song": "晴天"}, {"do": "play", "song": "十年"}]),
+    );
+    assert_eq!(last_reply(&b.say("就放你说的那几首里面的").await), "正在播放周杰伦的《晴天》。");
+    b.mock.steps(json!([{"do": "play", "song": "没有的歌", "artist": "某人"}]));
+    assert_eq!(last_reply(&b.say("那放另外那首没有的歌").await), "没有找到“某人 没有的歌”。");
+    b.mock.steps(json!([{"do": "volume", "to": 20}, {"do": "next"}]));
+    let answer = last_reply(&b.say("把声音调到二十，然后再换别的歌").await).to_string();
+    assert!(answer.starts_with("音量 20%。正在播放") && now().title != "晴天", "{answer}");
+    b.say("别放了，我要睡觉了").await;
+    assert!(b.core.player.is_idle());
+
+    // For a mood it picks from the songs there are.
+    b.mock.aside("choice", "2");
+    b.say("放点适合睡觉的音乐").await;
+    let asked = b.mock.asked("choice")[0].json()["messages"][1]["content"].as_str().unwrap().to_string();
+    let second = asked.lines().find(|line| line.starts_with("2. ")).unwrap();
+    assert!(second.ends_with(&now().title) && asked.ends_with("要求：适合睡觉的"), "{asked}: {}", now().title);
+    // If nothing fits there is still some music, and the user hears why.
+    b.mock.aside("choice", "0");
+    let answer = last_reply(&b.say("放点适合跳舞的音乐").await).to_string();
+    assert!(answer.starts_with("没有找到“适合跳舞的”的歌曲，先播放别的。正在播放") && now().playing, "{answer}");
+
+    // What is no wish for music is answered as ever.
+    b.mock.reply("它的歌词写得很真挚。");
+    assert_eq!(last_reply(&b.say("我觉得它的歌词写得真好").await), "它的歌词写得很真挚。");
+}
+
+/// A model that uses the tools itself does not have to know about kinds.
+#[tokio::test]
+async fn a_mood_is_no_name_to_search_for() {
+    let folder = tempfile::tempdir().unwrap();
+    songs(folder.path(), 200);
+    let settings = json!({"music_dir": folder.path(), "music_sources": ["local"], "tools": ["music"]});
+    let b = Bench::in_real_time(local(settings)).await;
+    let now = || b.core.player.snapshot();
+    b.say("播放远山").await;
+    b.mock.aside("choice", "1");
+    b.mock.call_tool("paper_music_control", json!({"action": "play", "query": "欢快点的音乐"}));
+    let answer = last_reply(&b.say("怎么都这么闷，给我整个欢快点的").await).to_string();
+    assert!(now().title != "远山" && answer.contains(&now().title), "{answer}");
+    // To look at the song is not to change it.
+    b.mock.call_tool("paper_music_status", json!({}));
+    b.mock.reply("好的，已经换成了一首新歌。");
+    b.mock.call_tool("paper_music_control", json!({"action": "play", "query": "远山"}));
+    let answer = last_reply(&b.say("它放得够久了，给我来点新鲜的").await).to_string();
+    assert_eq!((now().title.as_str(), answer.as_str()), ("远山", "正在播放丙丁的《远山》。"));
+    let asked = b.mock.asked("/api/chat");
+    let status = asked[asked.len() - 2].json()["messages"].as_array().unwrap().last().unwrap().clone();
+    assert!(
+        status["content"].as_str().unwrap().contains("\"playing\":true"),
+        "it only rests while they talk: {status}"
+    );
+}
+
+/// A station that sends silence for as long as anybody listens.
+async fn station() -> String {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/live", server.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut listener, _)) = server.accept().await {
+            tokio::spawn(async move {
+                let _ = listener.read(&mut [0; 4096]).await;
+                let mut head =
+                    Vec::from(*b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n\r\nRIFF\xff\xff\xff\x7fWAVEfmt ");
+                head.extend(b"\x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\xdb\xff\xff\x7f");
+                let mut sent = listener.write_all(&head).await;
+                while sent.is_ok() {
+                    sent = listener.write_all(&[128; 8000]).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+        }
+    });
+    address
+}
+
+#[tokio::test]
+async fn stations_are_changed_like_songs() {
+    let folder = tempfile::tempdir().unwrap();
+    songs(folder.path(), 200);
+    let stations = json!([{"name": "甲台", "url": station().await}, {"name": "乙台", "url": station().await}]);
+    let settings =
+        json!({"music_dir": folder.path(), "music_sources": ["local", "radio"], "stations": stations, "tools": []});
+    let b = Bench::in_real_time(local(settings)).await;
+    b.say("播放音乐").await;
+    assert_eq!(b.core.player.snapshot().source, Some("local"));
+    for (words, title) in
+        [("换个台", "甲台"), ("换个台吧。", "乙台"), ("下一个电台", "甲台"), ("上一个台", "乙台"), ("下一首", "甲台")]
+    {
+        let answer = last_reply(&b.say(words).await).to_string();
+        let now = b.core.player.snapshot();
+        assert_eq!((now.title.as_str(), now.playing, now.source), (title, true, Some("radio")), "{words}: {answer}");
+    }
+    assert!(b.mock.asked("/api/chat").is_empty());
+}
+
+#[tokio::test]
+async fn other_talk_is_left_alone() {
+    let folder = tempfile::tempdir().unwrap();
+    songs(folder.path(), 200);
+    let settings = json!({"music_dir": folder.path(), "music_sources": ["local"], "tools": ["music"]});
+    let b = Bench::in_real_time(local(settings)).await;
+    b.say("播放远山").await;
+    let talk = [
+        ("背一首古诗吧", "床前明月光，疑是地上霜。"),
+        // The next ones are poems too.
+        ("再来一首", "白日依山尽，黄河入海流。"),
+        ("再来一首", "春眠不觉晓，处处闻啼鸟。"),
+        ("继续", "夜来风雨声，花落知多少。"),
+        ("你会什么", "我会为你播放音乐、切换歌曲，也会帮你打开页面。"),
+        ("推荐一本书", "推荐刘慈欣的《三体》，看看吧。"),
+        ("好的", "祝你阅读愉快。"),
+        ("讲个笑话", "收音机正在播放《晴天》，外面却下雨了。"),
+    ];
+    for (words, answer) in talk {
+        b.mock.reply(answer);
+        assert_eq!(last_reply(&b.say(words).await), answer, "{words}");
+    }
+    assert_eq!(b.mock.asked("/api/chat").len(), talk.len(), "nobody was asked twice");
+    // Nor can a model take it for a song.
+    b.mock.call_tool("paper_music_control", json!({"action": "next"}));
+    b.mock.reply("小明问爸爸：为什么天这么黑？");
+    b.say("再来一个").await;
+    let now = b.core.player.snapshot();
+    assert_eq!((now.title.as_str(), now.playing), ("远山", true));
+    // The song is only mentioned to the model if it may matter.
+    let told = |text: &str| {
+        let asked = b.mock.asked("/api/chat");
+        let last = |r: &common::Asked| r.json()["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+        let question = asked.iter().map(last).find(|question| question.contains(text)).unwrap();
+        question.contains("音乐现在的状态")
+    };
+    assert!(!told("推荐一本书") && !told("讲个笑话") && !told("再来一首"));
+    b.mock.reply("它是丙丁唱的。");
+    b.say("你知道这首歌是谁唱的吗").await;
+    assert!(told("你知道这首歌是谁唱的吗"));
+    // Whoever has to think again does not say the same twice.
+    b.mock.reply("心情不好的时候别硬扛着。正在为你播放周杰伦的《晴天》。");
+    b.mock.reply("心情不好的时候别硬扛着。想说说是什么事情吗？");
+    b.say("今天心情不太好").await;
+    let spoken = b.mock.spoken();
+    assert_eq!(spoken.iter().filter(|said| said.contains("别硬扛着")).count(), 1, "{spoken:?}");
+    assert_eq!(spoken.last().unwrap(), "想说说是什么事情吗？");
+    // What nobody can do is not done to the music instead.
+    b.mock.reply("好的，已经为你把灯关掉了。");
+    b.mock.reply("已经关掉了。");
+    let answer = last_reply(&b.say("把灯关掉").await).to_string();
+    assert!(answer.starts_with("抱歉，这次没有操作成功") && b.core.player.snapshot().playing, "{answer}");
+    // Songs are changed as ever.
+    b.say("换一首歌").await;
+    assert_ne!(b.core.player.snapshot().title, "远山");
+}
+
+#[tokio::test]
+async fn a_model_does_not_make_up_the_weather() {
+    let b = Bench::new(local(json!({"tools": ["music", "weather"]}))).await;
+    let none = "抱歉，无法连接天气服务，请检查网络。";
+    assert_eq!(last_reply(&b.say("今天天气怎么样").await), none);
+    assert_eq!(last_reply(&b.say("那明天呢？").await), none, "the same question for another day");
+    assert_eq!(last_reply(&b.say("后天呢").await), none, "and for one more");
+    assert!(b.mock.asked("/api/chat").is_empty());
+    b.mock.reply("明天上海晴，气温 3 到 10 度，适合洗车。");
+    b.mock.call_tool("paper_weather", json!({}));
+    b.mock.reply("现在查不到天气，没法判断。");
+    let seen = b.say("那适合洗车不").await;
+    assert_eq!(last_reply(&seen), "现在查不到天气，没法判断。");
+    assert!(!b.mock.spoken().iter().any(|said| said.contains("10 度")));
+    // Talk about other things is left alone.
+    b.mock.reply("从前有个晴朗的早晨，气温很低。他正在播放一首老歌。");
+    assert!(last_reply(&b.say("给我讲个很短的故事吧，要温馨一点的").await).contains("老歌"));
+}
+
+#[tokio::test]
+async fn an_offered_song_is_played_on_a_yes() {
+    let folder = tempfile::tempdir().unwrap();
+    songs(folder.path(), 200);
+    let settings = json!({"music_dir": folder.path(), "music_sources": ["local"], "tools": ["music"]});
+    let b = Bench::in_real_time(local(settings)).await;
+    b.mock.reply("推荐丙丁的《远山》，要播放吗？");
+    b.say("你能给我推荐一首歌吗").await;
+    assert!(b.core.player.is_idle());
+    assert_eq!(last_reply(&b.say("好的").await), "正在播放丙丁的《远山》。");
+    assert_eq!(b.core.player.snapshot().title, "远山");
+    // A mere recommendation is enough, also while something else plays.
+    b.mock.reply("推荐甲乙的《清晨》，旋律轻快，很适合开车。");
+    b.say("你给我推荐一首适合开车听的吧，先别放").await;
+    assert_eq!(b.core.player.snapshot().title, "远山");
+    assert_eq!(last_reply(&b.say("好的，放吧").await), "正在播放甲乙的《清晨》。");
+    // Without a name the model knows which one is meant.
+    b.mock.reply("那就换个口味。你想听安静的，还是热闹的歌？");
+    b.say("你有什么建议").await;
+    b.mock.call_tool("paper_music_control", json!({"action": "play", "query": "傍晚"}));
+    assert_eq!(last_reply(&b.say("第一种吧").await), "正在播放甲乙的《傍晚》。");
+    // One that nobody has is no reason to go on with the present song.
+    b.mock.reply("推荐戊己的《大海》。");
+    b.say("再给我推荐一首吧，先别放").await;
+    b.mock.call_tool("paper_music_control", json!({"action": "play", "query": "远山"}));
+    assert_eq!(last_reply(&b.say("好的，放吧").await), "正在播放丙丁的《远山》。");
 }
 
 #[tokio::test]

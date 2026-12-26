@@ -164,8 +164,8 @@ pub fn scan(port: &str) -> Res<Vec<Network>> {
 }
 
 /// Store the settings; the device restarts with them. Without a password it
-/// keeps the one it knows for the same network.
-pub fn save(port: &str, ssid: &str, password: &str, server: &str) -> Res<()> {
+/// keeps the one it knows for the same network. Returns its identifier.
+pub fn save(port: &str, ssid: &str, password: &str, server: &str) -> Res<String> {
     if ssid.is_empty() || ssid.len() > 32 {
         return input("Wi-Fi 名称须为 1 到 32 个字节。");
     }
@@ -185,7 +185,7 @@ pub fn save(port: &str, ssid: &str, password: &str, server: &str) -> Res<()> {
     let until = Instant::now() + Duration::from_secs(4);
     while let Some(answer) = line.answer(until)? {
         match answer.as_str() {
-            "saved" => return Ok(()),
+            "saved" => return Ok(info.id),
             "refused" => return input("设备没有接受这些设置，请检查后重试。"),
             _ => {}
         }
@@ -207,13 +207,13 @@ mod tests {
         }
         assert_eq!((hex("").as_str(), unhex("-").as_str()), ("-", ""));
         let info = read_info(&format!(
-            "info firmware=1.1.0 model=M5Paper id=0011 state=online ssid={} server={} ip=10.0.0.7 later=1",
+            "info firmware=1.1.0 model=PaperS3 id=0011 state=online ssid={} server={} ip=10.0.0.7 later=1",
             hex("家"),
             hex("http://x")
         ))
         .unwrap();
         assert_eq!((info.firmware.as_str(), info.ssid.as_str(), info.address.as_str()), ("1.1.0", "家", "10.0.0.7"));
-        assert_eq!((info.model.as_str(), info.id.as_str()), ("M5Paper", "0011"));
+        assert_eq!((info.model.as_str(), info.id.as_str()), ("PaperS3", "0011"));
         assert_eq!(read_info("saved"), None);
     }
 

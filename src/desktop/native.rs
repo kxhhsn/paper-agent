@@ -4,7 +4,6 @@
 //! loop runs there while the dashboard works on others. The web page belongs
 //! to the system's own component, whose processes end with the window.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -164,58 +163,22 @@ impl Tray {
 }
 
 /// Serve the desktop until the user quits.
-pub fn run(runtime: &Runtime, app: Arc<App>, mode: Mode, mut requests: UnboundedReceiver<Request>) {
+pub fn run(runtime: &Runtime, app: Arc<App>, mode: Mode, requests: UnboundedReceiver<Request>) {
     if mode == Mode::Headless {
-        runtime.block_on(async {
-            while let Some(request) = requests.recv().await {
-                match request {
-                    Request::Quit => return,
-                    Request::Autostart(_) => {}
-                    _ => info!("请在浏览器中打开 {}", app.address()),
-                }
-            }
-        });
-        return;
+        return runtime.block_on(without_window(&app, requests));
     }
     let mut events = EventLoopBuilder::<Message>::with_user_event().build();
     #[cfg(target_os = "macos")]
     events.set_activation_policy(ActivationPolicy::Accessory);
     let proxy = events.create_proxy();
-    let forward = proxy.clone();
-    runtime.spawn(async move {
-        while let Some(request) = requests.recv().await {
-            if forward.send_event(Message::Ask(request)).is_err() {
-                return;
-            }
-        }
-    });
-    let (report, watched) = (proxy.clone(), app.clone());
-    runtime.spawn(async move {
-        let mut versions = watched.core.versions();
-        let mut last = String::new();
-        while versions.changed().await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            versions.borrow_and_update();
-            let status = watched.core.summary();
-            if status != last {
-                last = status.clone();
-                if report.send_event(Message::Status(status)).is_err() {
-                    return;
-                }
-            }
-        }
-    });
-    // The component keeps its cache here, because the program's own folder
-    // cannot be written to.
-    let folder: PathBuf = app.core.paths.cache().join("webview");
-    let mut context = WebContext::new(Some(folder));
-    let mut tray: Option<Tray> = None;
-    let mut shown: Option<Shown> = None;
+    runtime.spawn(pass_on(requests, proxy.clone()));
+    runtime.spawn(tell_status(app.clone(), proxy.clone()));
+    let mut desktop = Desktop::new(app);
     events.run_return(|event, target, flow| {
         *flow = ControlFlow::Wait;
         let request = match event {
             Event::NewEvents(StartCause::Init) => {
-                tray = Tray::new(&proxy);
+                desktop.tray = Tray::new(&proxy);
                 if mode != Mode::Window {
                     return;
                 }
@@ -225,13 +188,13 @@ pub fn run(runtime: &Runtime, app: Arc<App>, mode: Mode, mut requests: Unbounded
             Event::Reopen { .. } => Request::Open(None),
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 // Changes in the page are saved as they are made.
-                shown = None;
+                desktop.shown = None;
                 #[cfg(target_os = "macos")]
                 target.set_activation_policy_at_runtime(ActivationPolicy::Accessory);
                 return;
             }
             Event::UserEvent(Message::Status(status)) => {
-                if let Some(tray) = &tray {
+                if let Some(tray) = &desktop.tray {
                     tray.status.set_text(status);
                 }
                 return;
@@ -239,37 +202,97 @@ pub fn run(runtime: &Runtime, app: Arc<App>, mode: Mode, mut requests: Unbounded
             Event::UserEvent(Message::Ask(request)) => request,
             _ => return,
         };
+        if !desktop.answer(request, target) {
+            *flow = ControlFlow::Exit;
+        }
+    });
+}
+
+async fn without_window(app: &App, mut requests: UnboundedReceiver<Request>) {
+    while let Some(request) = requests.recv().await {
+        match request {
+            Request::Quit => return,
+            Request::Autostart(_) => {}
+            _ => info!("请在浏览器中打开 {}", app.address()),
+        }
+    }
+}
+
+/// Bring requests to the thread of the window.
+async fn pass_on(mut requests: UnboundedReceiver<Request>, window: EventLoopProxy<Message>) {
+    while let Some(request) = requests.recv().await {
+        if window.send_event(Message::Ask(request)).is_err() {
+            return;
+        }
+    }
+}
+
+/// Keep the line at the top of the tray menu current.
+async fn tell_status(app: Arc<App>, window: EventLoopProxy<Message>) {
+    let mut versions = app.core.versions();
+    let mut last = String::new();
+    while versions.changed().await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        versions.borrow_and_update();
+        let status = app.core.summary();
+        if status != last {
+            last = status.clone();
+            if window.send_event(Message::Status(status)).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+struct Desktop {
+    app: Arc<App>,
+    context: WebContext,
+    tray: Option<Tray>,
+    shown: Option<Shown>,
+}
+
+impl Desktop {
+    fn new(app: Arc<App>) -> Self {
+        // The component keeps its cache here, because the program's own folder
+        // cannot be written to.
+        let context = WebContext::new(Some(app.core.paths.cache().join("webview")));
+        Self { app, context, tray: None, shown: None }
+    }
+
+    /// Do what was asked for, and tell whether the program goes on.
+    fn answer(&mut self, request: Request, target: &EventLoopWindowTarget<Message>) -> bool {
         match request {
             Request::Open(_) => {
                 #[cfg(target_os = "macos")]
                 target.set_activation_policy_at_runtime(ActivationPolicy::Regular);
-                if shown.is_none() {
-                    match Shown::open(target, &app, &mut context) {
-                        Ok(new) => shown = Some(new),
+                if self.shown.is_none() {
+                    match Shown::open(target, &self.app, &mut self.context) {
+                        Ok(new) => self.shown = Some(new),
                         Err(e) => {
                             info!("无法显示窗口（{e}），改用浏览器打开。");
-                            browse(&app.address());
+                            browse(&self.app.address());
                         }
                     }
                 }
-                if let Some(shown) = &shown {
+                if let Some(shown) = &self.shown {
                     shown.show();
                 }
             }
-            Request::Browse => browse(&app.address()),
+            Request::Browse => browse(&self.app.address()),
             Request::Autostart(on) => {
                 if let Err(e) = entry::set_autostart(on) {
                     warn!("{e}");
                 }
-                if let Some(tray) = &tray {
+                if let Some(tray) = &self.tray {
                     tray.autostart.set_checked(entry::autostart());
                 }
-                app.core.touch();
+                self.app.core.touch();
             }
             Request::Quit => {
-                shown = None;
-                *flow = ControlFlow::Exit;
+                self.shown = None;
+                return false;
             }
         }
-    });
+        true
+    }
 }

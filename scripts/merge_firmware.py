@@ -6,7 +6,6 @@ build data, so the file holds exactly what `pio run -t upload` would write.
 Blank space is filled with 0xFF, which Paper Agent recognises and skips.
 
     python scripts/merge_firmware.py papers3 dist/paper-agent-papers3.bin
-    python scripts/merge_firmware.py m5paper dist/paper-agent-m5paper.bin
 """
 from __future__ import annotations
 

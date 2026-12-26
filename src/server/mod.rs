@@ -2,16 +2,18 @@
 //!
 //! Two kinds of peers exist. Browsers on this computer may do everything.
 //! Other devices reach only what a screen needs, unless the user opened the
-//! control page to them.
+//! control page to them, perhaps with a password. A computer without a
+//! desktop has only the second kind.
 
 mod api;
 mod assets;
 mod discovery;
 mod events;
 mod firmware;
+pub mod login;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -29,6 +31,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::app::App;
+use crate::settings::AppSettings;
 use crate::util::Fail;
 
 /// Paths a screen uses. They show and move the dashboard but reveal no
@@ -89,8 +92,9 @@ impl Server {
                 warn!("网页服务停止：{e}");
             }
         });
-        info!("控制页面：http://127.0.0.1:{}", address.port());
         *self.running.lock() = Some((address, stop));
+        let lan = self.app.lan_address().filter(|_| settings.server);
+        info!("控制页面：{}", lan.unwrap_or_else(|| format!("http://127.0.0.1:{}", address.port())));
         Ok(address)
     }
 
@@ -121,6 +125,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/", get(assets::index))
         .route("/screen", get(assets::screen))
         .route("/static/{name}", get(assets::file))
+        .route("/api/login", get(login::status).post(login::enter))
+        .route("/api/login/leave", post(login::leave))
+        .route("/api/login/password", post(login::change))
         .route("/api/state", get(events::state))
         .route("/api/events", get(events::socket))
         .route("/api/picture", get(api::frame))
@@ -139,6 +146,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/quotes/own", get(api::own_quotes).post(api::own_quotes_change))
         .route("/api/sources", get(api::sources).post(api::sources_change))
         .route("/api/remotes", get(api::remotes))
+        .route("/api/screens", post(api::screens))
         .route("/api/tools", get(api::catalog))
         .route("/api/mcp", get(api::mcp_list).post(api::mcp_change))
         .route("/api/endpoints", get(api::endpoints).post(api::endpoints_change))
@@ -147,6 +155,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/music/play", post(api::music_play))
         .route("/api/music/cover", get(api::music_cover))
         .route("/api/music/library", get(api::music_library))
+        .route("/api/music/folders", get(api::music_folders))
+        .route("/api/music/volume", post(api::music_volume))
         .route("/api/music/browse", post(api::music_browse))
         .route("/api/music/seek", post(api::music_seek))
         .route("/api/music/shelf", get(api::music_shelf))
@@ -160,7 +170,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/app/action", post(api::app_action))
         .route("/api/app/log", get(api::log))
         .route("/api/firmware", get(firmware::overview))
-        .route("/api/firmware/releases", post(firmware::releases))
+        .route("/api/releases", post(firmware::releases))
+        .route("/api/app/update", post(firmware::update))
         .route("/api/firmware/flash", post(firmware::flash))
         .route("/api/firmware/wifi", post(firmware::wifi))
         .layer(DefaultBodyLimit::max(256 * 1024))
@@ -169,40 +180,27 @@ pub fn router(app: Arc<App>) -> Router {
         .with_state(app)
 }
 
+/// Whether somebody sits in front of this computer. A program on it that
+/// passes requests on speaks for others.
+fn is_here(peer: SocketAddr, headers: &HeaderMap, settings: &AppSettings) -> bool {
+    !settings.server && peer.ip().to_canonical().is_loopback() && !login::passed_on(headers)
+}
+
+/// Whether a visitor may use the control page.
+fn may_enter(app: &App, peer: SocketAddr, headers: &HeaderMap) -> bool {
+    let settings = app.core.app();
+    let free = !settings.server && !app.login.is_set();
+    is_here(peer, headers, &settings) || settings.lan && settings.web_control && (free || app.login.knows(headers))
+}
+
 /// Check who is asking before anything else happens.
 async fn guard(
     State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request, next: Next,
 ) -> Response {
-    let settings = app.core.app();
-    let headers = request.headers();
-    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-    if !trusted_host(host, &settings.allowed_hosts) {
-        return (StatusCode::BAD_REQUEST, "Invalid host header").into_response();
-    }
-    let local = peer.ip().to_canonical().is_loopback();
-    let path = request.uri().path();
-    // Connections from before the setting was turned off may still be open.
-    if !local && !settings.lan {
-        return error(StatusCode::FORBIDDEN, "局域网连接已关闭。");
-    }
-    if !local && !settings.web_control && !PANEL.contains(&path) {
-        let text = "其他设备的网页控制没有启用。请在电脑上的 Paper Agent「设置」中启用「远程网页控制」。";
-        if path == "/" {
-            let page = format!(
-                "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
-                <title>Paper Agent</title><body style=\"font:18px/1.7 sans-serif;max-width:28em;margin:20vh auto;padding:0 1em\">{text}"
-            );
-            return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], page).into_response();
-        }
-        return error(StatusCode::FORBIDDEN, text);
-    }
-    if !local && path == "/api/app/action" {
-        return error(StatusCode::FORBIDDEN, "这个操作只能在运行 Paper Agent 的电脑上进行。");
-    }
-    if request.method() == Method::POST && !same_origin(headers, host) {
-        return error(StatusCode::FORBIDDEN, "请从管理页面操作。");
-    }
-    let mut response = next.run(request).await;
+    let mut response = match refuse(&app, peer, &request) {
+        Some(refusal) => refusal,
+        None => next.run(request).await,
+    };
     let headers = response.headers_mut();
     // No other site may embed or read anything from here.
     headers.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
@@ -211,6 +209,53 @@ async fn guard(
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
+}
+
+/// The answer to a request that is not allowed.
+fn refuse(app: &App, peer: SocketAddr, request: &Request) -> Option<Response> {
+    let settings = app.core.app();
+    let (headers, path) = (request.headers(), request.uri().path());
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    let refusal = |status, text: &str| Some(if path == "/" { page(status, text) } else { error(status, text) });
+    let (here, screen) = (is_here(peer, headers, &settings), PANEL.contains(&path));
+    // Without a password the name in the address is all that tells the user's
+    // own page from one that somebody else has pointed at this computer.
+    if !trusted_host(host, &settings.allowed_hosts) && (here || screen || !app.login.is_set()) {
+        return refusal(StatusCode::BAD_REQUEST, "请使用 IP 地址打开，或在“设置”中添加这个主机名。");
+    }
+    // Connections from before the setting was turned off may still be open.
+    if !here && !settings.lan {
+        return refusal(StatusCode::FORBIDDEN, "局域网连接已关闭。");
+    }
+    if !here && !screen {
+        if !settings.web_control {
+            let text = "其他设备的网页控制没有启用。请在电脑上的 Paper Agent「设置」中启用「远程网页控制」。";
+            return refusal(StatusCode::FORBIDDEN, text);
+        }
+        if !path.starts_with("/static/") && path != "/api/login" && !may_enter(app, peer, headers) {
+            let page = path == "/";
+            return Some(if page { assets::login() } else { error(StatusCode::UNAUTHORIZED, "请先登录。") });
+        }
+    }
+    if settings.server && path == "/api/app/update" {
+        return refusal(StatusCode::FORBIDDEN, "请在主机上重新运行安装命令来更新。");
+    }
+    if !here && !settings.server && matches!(path, "/api/app/action" | "/api/app/update") {
+        return refusal(StatusCode::FORBIDDEN, "这个操作只能在运行 Paper Agent 的电脑上进行。");
+    }
+    if request.method() == Method::POST && !same_origin(headers, host) {
+        return refusal(StatusCode::FORBIDDEN, "请从管理页面操作。");
+    }
+    None
+}
+
+/// A page that only says something.
+fn page(status: StatusCode, text: &str) -> Response {
+    let page = format!(
+        "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>Paper Agent</title>\
+        <body style=\"font:18px/1.7 sans-serif;max-width:28em;margin:20vh auto;padding:0 1em\">{text}"
+    );
+    (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], page).into_response()
 }
 
 /// A host name under someone else's control could be pointed at this computer
@@ -225,7 +270,22 @@ fn trusted_host(header: &str, extra: &[String]) -> bool {
             _ => &host,
         }
     };
-    name == "localhost" || name.parse::<IpAddr>().is_ok() || extra.iter().any(|e| e == name)
+    // The name of this computer itself, as routers and mDNS spread it.
+    let own = name.strip_suffix(".local").or(name.strip_suffix(".lan")).unwrap_or(name) == own_name();
+    name == "localhost" || own || name.parse::<IpAddr>().is_ok() || extra.iter().any(|e| e == name)
+}
+
+/// The name of this computer without a domain, or one that nothing is called.
+fn own_name() -> &'static str {
+    static NAME: LazyLock<String> = LazyLock::new(|| {
+        let name = match std::fs::read_to_string("/proc/sys/kernel/hostname") {
+            Ok(name) => name,
+            Err(_) => std::env::var("COMPUTERNAME").unwrap_or_default(),
+        };
+        let name = name.trim().split('.').next().unwrap_or("").to_ascii_lowercase();
+        if name.is_empty() { " ".into() } else { name }
+    });
+    &NAME
 }
 
 /// Changes are only accepted from this program's own pages, or from a device

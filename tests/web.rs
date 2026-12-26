@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 #[tokio::test]
 async fn the_panel_gets_pictures_and_sends_touches() {
-    let b = Bench::new(json!({})).await;
+    let b = Bench::new(json!({"screens": [{"id": "ip:192.168.1.50"}]})).await;
     let panel = "192.168.1.50";
     let (status, headers, body) = b.request("GET", "/api/picture?after=-1", Value::Null, panel, &[]).await;
     assert_eq!(status, 200);
@@ -41,8 +41,8 @@ async fn the_panel_gets_pictures_and_sends_touches() {
     assert_eq!((status, body.len()), (StatusCode::NOT_MODIFIED, 0));
     assert_eq!(headers["x-frame-version"], version.to_string().as_str());
 
-    // Touching the middle card opens the weather page.
-    let (status, _, _) = b.request("POST", "/api/touch", json!({"x": 480, "y": 270}), panel, &[]).await;
+    // Touching the card of the weather opens its page.
+    let (status, _, _) = b.request("POST", "/api/touch", json!({"x": 750, "y": 200}), panel, &[]).await;
     assert_eq!(status, 200);
     let (status, headers, _) = b.request("GET", &same, Value::Null, panel, &[]).await;
     assert_eq!(status, 200);
@@ -54,13 +54,13 @@ async fn the_panel_gets_pictures_and_sends_touches() {
     assert_eq!(headers["x-frame-base"], newer.to_string().as_str());
     assert!(part.len() < 4000 && plane(&part)[..64_800].iter().filter(|b| **b != 0).count() < 8000, "{}", part.len());
     assert_eq!(b.api("GET", "/api/state", Value::Null).await.1["page"], "weather");
-    let (status, answer) = b.api("POST", "/api/touch", json!({"x": 960, "y": 1})).await;
-    assert_eq!((status, answer["error"].as_str()), (StatusCode::BAD_REQUEST, Some("坐标越界")));
+    let (status, _, answer) = b.request("POST", "/api/touch", json!({"x": 960, "y": 1}), panel, &[]).await;
+    assert_eq!((status, answer.as_slice()), (StatusCode::BAD_REQUEST, "{\"error\":\"坐标越界\"}".as_bytes()));
 }
 
 #[tokio::test]
 async fn a_waiting_panel_gets_the_next_picture_at_once() {
-    let b = Bench::new(json!({})).await;
+    let b = Bench::new(json!({"screens": [{"id": "7cdfa1b2c3d4"}]})).await;
     let about = [
         ("user-agent", "PaperAgentFirmware/1.1.0"),
         ("x-paper-id", "7CDFA1B2C3D4"),
@@ -92,16 +92,16 @@ async fn a_waiting_panel_gets_the_next_picture_at_once() {
     let state = b.api("GET", "/api/state", Value::Null).await.1;
     assert_eq!(
         state["screens"],
-        json!([{"id": "7cdfa1b2c3d4", "name": "", "show": "", "online": true, "address": "192.168.1.50",
-            "model": "PaperS3", "firmware": "1.1.0", "battery": 83, "signal": -50}])
+        json!([{"id": "7cdfa1b2c3d4", "name": "", "show": "", "kind": "papers3", "main": true, "online": true,
+            "address": "192.168.1.50", "model": "PaperS3", "firmware": "1.1.0", "battery": 83, "signal": -50}])
     );
 }
 
 #[tokio::test]
 async fn every_screen_can_have_its_own_page() {
-    let b = Bench::new(json!({})).await;
-    let screens = json!([{"id": "aaaa00000001", "name": "厨房", "show": "music"}, {"id": "aaaa00000002", "name": "书房", "show": "own"}]);
-    assert_eq!(b.api("POST", "/api/config", json!({"screens": screens})).await.0, 200);
+    let screens = json!([{"id": "aaaa00000001", "name": "厨房", "show": "music"},
+        {"id": "aaaa00000002", "name": "书房", "show": "own"}, {"id": "aaaa00000003"}]);
+    let b = Bench::new(json!({"screens": screens, "main_screen": "aaaa00000003"})).await;
     let frame = async |id: &str, after: &str| {
         let path = format!("/api/screen.png?after={after}");
         let (status, headers, body) = b.request("GET", &path, Value::Null, "192.168.1.50", &[("x-paper-id", id)]).await;
@@ -112,7 +112,7 @@ async fn every_screen_can_have_its_own_page() {
     let (_, shared, same) = frame("aaaa00000003", "-1").await;
     assert!(music != home && home == same, "two of them show the start page");
     assert!(kitchen != study && study != shared, "but no two share a version");
-    // The remote and the page move the shared view only.
+    // The remote and the page move the main screen only.
     b.core.action("", "open_weather", false).await.unwrap();
     assert_eq!(frame("aaaa00000001", &kitchen).await.0, StatusCode::NOT_MODIFIED);
     assert_eq!(frame("aaaa00000002", &study).await.0, StatusCode::NOT_MODIFIED);
@@ -124,22 +124,55 @@ async fn every_screen_can_have_its_own_page() {
             b.request("POST", "/api/touch", json!({"x": x, "y": y}), "192.168.1.50", &[("x-paper-id", id)]).await.0
         }
     };
-    assert_eq!(touch("aaaa00000002", 800, 300).await, 200);
+    assert_eq!(touch("aaaa00000002", 750, 420).await, 200);
     assert_eq!(frame("aaaa00000002", &study).await.2, music, "the last card opens the music");
     assert_eq!(touch("aaaa00000001", 40, 40).await, 200);
     assert_eq!(frame("aaaa00000001", &kitchen).await.0, StatusCode::NOT_MODIFIED, "a fixed page has no way back");
     assert_eq!(b.api("GET", "/api/state", Value::Null).await.1["page"], "weather");
-    // Following again shows what the others show.
-    let screens = json!([{"id": "aaaa00000001", "name": "厨房", "show": ""}]);
+    // Following shows what the main screen shows.
+    let screens = json!([{"id": "aaaa00000001", "name": "厨房", "show": ""}, {"id": "aaaa00000003"}]);
     assert_eq!(b.api("POST", "/api/config", json!({"screens": screens})).await.0, 200);
     let (_, _, now) = frame("aaaa00000001", &kitchen).await;
     assert_eq!(now, frame("aaaa00000003", "-1").await.2);
     let (status, headers, _) =
         b.request("GET", "/api/preview.png?screen=aaaa00000001", Value::Null, "127.0.0.1", &[]).await;
     assert_eq!((status, headers["content-type"].to_str().unwrap()), (StatusCode::OK, "image/png"));
-    let state = b.api("GET", "/api/state", Value::Null).await.1;
-    let names: Vec<&str> = state["screens"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["厨房", "", ""], "screens without a name are listed as well");
+    // Another one can be the main screen. One that is gone cannot stay it.
+    let main = async |change: Value| {
+        assert_eq!(b.api("POST", "/api/config", change.clone()).await.0, 200, "{change}");
+        let state = b.api("GET", "/api/state", Value::Null).await.1;
+        let rows = state["screens"].as_array().unwrap().clone();
+        rows.iter().find(|s| s["main"] == true).map(|s| s["id"].as_str().unwrap().to_string())
+    };
+    assert_eq!(main(json!({"main_screen": "aaaa00000001"})).await.as_deref(), Some("aaaa00000001"));
+    assert_eq!(main(json!({"screens": [{"id": "aaaa00000003"}]})).await.as_deref(), Some("aaaa00000003"));
+    assert_eq!(frame("aaaa00000003", "-1").await.0, 200);
+}
+
+#[tokio::test]
+async fn without_the_main_screen_the_remote_moves_another() {
+    let screens = json!([{"id": "aaaa00000001"}, {"id": "aaaa00000002", "show": "own"}]);
+    let b = Bench::new(json!({"screens": screens})).await;
+    let ask = async |id: &str| {
+        let path = "/api/screen.png?after=-1";
+        b.request("GET", path, Value::Null, "192.168.1.50", &[("x-paper-id", id)]).await.2
+    };
+    let press = async |key: &str| {
+        b.core.on_key(common::REMOTE, key, 1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    };
+    // Only the second one is switched on.
+    let home = ask("aaaa00000002").await;
+    press("KEY_TV").await;
+    let clock = ask("aaaa00000002").await;
+    assert_ne!(clock, home);
+    // The other one comes back, and gets the keys from then on.
+    assert_eq!(ask("aaaa00000001").await, home);
+    press("KEY_TV").await;
+    assert_eq!((ask("aaaa00000001").await, ask("aaaa00000002").await), (clock.clone(), clock));
+    press("KEY_HOME").await;
+    assert_eq!(ask("aaaa00000001").await, home);
+    assert_ne!(ask("aaaa00000002").await, home, "it stays where it was");
 }
 
 #[tokio::test]
@@ -150,22 +183,123 @@ async fn any_browser_can_be_a_screen() {
     assert!(status == 200 && String::from_utf8(page).unwrap().contains("/static/screen.js"));
     assert_eq!(b.request("GET", "/static/screen.js", Value::Null, tablet, &[]).await.0, 200);
     let id = [("x-paper-id", "web-0a1b2c3d")];
-    let (status, headers, body) = b.request("GET", "/api/screen.png?after=-1", Value::Null, tablet, &id).await;
+    let ask = async |more: &[(&str, &str)]| {
+        b.request("GET", "/api/screen.png?after=-1", Value::Null, tablet, &[&id[..], more].concat()).await
+    };
+    let state = async || b.api("GET", "/api/state", Value::Null).await.1;
+    // Whoever knows the address could open it, so the user has to agree.
+    let (status, headers, _) = ask(&[]).await;
+    assert_eq!((status, &headers["x-screen"]), (StatusCode::FORBIDDEN, &"waiting".parse().unwrap()));
+    assert!(headers.contains_key("x-clock") && !headers.contains_key("x-agent-id"));
+    assert_eq!(b.request("POST", "/api/touch", json!({"x": 1, "y": 1}), tablet, &id).await.0, 400);
+    let now = state().await;
+    let row = json!({"id": "web-0a1b2c3d", "kind": "browser", "address": tablet, "model": "", "firmware": "",
+        "battery": null, "refused": false});
+    assert_eq!((&now["screens"], &now["waiting"]), (&json!([]), &json!([row])));
+    let change = async |operation: &str| {
+        let body = json!({"operation": operation, "id": "web-0a1b2c3d", "kind": "browser"});
+        assert_eq!(b.api("POST", "/api/screens", body).await.0, 200, "{operation}");
+    };
+    change("add").await;
+    let (status, headers, body) = ask(&[]).await;
     assert_eq!(
         (status, &body[1..4], headers["content-type"].to_str().unwrap()),
         (StatusCode::OK, &b"PNG"[..], "image/png")
     );
     let own = [("x-paper-id", "web-0a1b2c3d"), ("origin", "http://127.0.0.1:8765"), ("sec-fetch-site", "same-origin")];
-    assert_eq!(b.request("POST", "/api/touch", json!({"x": 480, "y": 300}), tablet, &own).await.0, 200);
-    let state = b.api("GET", "/api/state", Value::Null).await.1;
-    assert_eq!((state["page"].as_str(), state["screens"][0]["id"].as_str()), (Some("weather"), Some("web-0a1b2c3d")));
+    assert_eq!(b.request("POST", "/api/touch", json!({"x": 750, "y": 200}), tablet, &own).await.0, 200);
+    let now = state().await;
+    assert_eq!((now["page"].as_str(), now["screens"][0]["id"].as_str()), (Some("weather"), Some("web-0a1b2c3d")));
+    assert_eq!(now["waiting"], json!([]));
+    // Removing it takes effect while it waits for the next picture, and it
+    // does not come back although it still asks.
+    assert!(headers.contains_key("x-agent-id"));
+    // The weather page changes once more when nothing could be read.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let version = ask(&[]).await.1["x-frame-version"].to_str().unwrap().to_string();
+    let path = format!("/api/screen.png?after={version}&wait=10");
+    let started = std::time::Instant::now();
+    let ((status, headers, _), _) = tokio::join!(b.request("GET", &path, Value::Null, tablet, &id), async {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        change("remove").await;
+    });
+    assert_eq!((status, &headers["x-screen"]), (StatusCode::GONE, &"refused".parse().unwrap()));
+    assert!(started.elapsed() < Duration::from_millis(700));
+    assert_eq!(ask(&[]).await.0, StatusCode::GONE);
+    let now = state().await;
+    assert_eq!((&now["screens"], &now["waiting"]), (&json!([]), &json!([])));
+    // A search still shows it, and so does somebody who asks again there.
+    assert_eq!(b.core.strangers()[0]["refused"], true);
+    assert_eq!(ask(&[("x-paper-ask", "1")]).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(state().await["waiting"][0]["id"], "web-0a1b2c3d");
+    change("remove").await;
+    assert_eq!(ask(&[]).await.0, StatusCode::GONE, "nobody wanted it");
+}
+
+/// A PaperS3 without a computer, as its firmware behaves.
+async fn lost_screen(id: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap().to_string();
+    let task = tokio::spawn(async move {
+        let mut buffer = [0u8; 200];
+        loop {
+            let (size, from) = socket.recv_from(&mut buffer).await.unwrap();
+            let text = String::from_utf8_lossy(&buffer[..size]).into_owned();
+            if let Some(order) = text.strip_prefix("paper-screen! ") {
+                socket.send_to(b"paper-screen ok", from).await.unwrap();
+                return order.to_string();
+            }
+            if text.starts_with("paper-screen?") {
+                let about = format!("paper-screen id={id} model=PaperS3 firmware=1.5.0 battery=87 state=free agent=");
+                socket.send_to(about.as_bytes(), from).await.unwrap();
+            }
+        }
+    });
+    (address, task)
 }
 
 #[tokio::test]
-async fn remotes_have_their_own_keys_and_long_presses() {
+async fn a_screen_is_found_and_gets_this_computer() {
+    let b = Bench::new(json!({})).await;
+    let (address, screen) = lost_screen("e8f60a123456").await;
+    let screens = async |body: Value| b.api("POST", "/api/screens", body).await;
+    let (status, answer) = screens(json!({"operation": "find", "address": address})).await;
+    let found = json!({"id": "e8f60a123456", "kind": "papers3", "address": address, "state": "free",
+        "firmware": "1.5.0", "battery": 87, "added": false});
+    assert_eq!((status, &answer["found"]), (StatusCode::OK, &json!([found])));
+    for bad in ["8.8.8.8", "paper.local", "192.168.1"] {
+        assert_eq!(screens(json!({"operation": "find", "address": bad})).await.0, 400, "{bad}");
+    }
+    let mut body = found.clone();
+    body["operation"] = json!("add");
+    assert_eq!(screens(body.clone()).await.0, 200);
+    let order = screen.await.unwrap();
+    let agent = b.core.app().id;
+    assert_eq!(order, format!("e8f60a123456 8765 {agent}"));
+    let state = b.api("GET", "/api/state", Value::Null).await.1;
+    assert_eq!((&state["screens"][0]["id"], &state["screens"][0]["main"]), (&json!("e8f60a123456"), &json!(true)));
+
+    // Once it was removed and has been told so, it has to be found again.
+    let about = [("x-paper-id", "e8f60a123456"), ("user-agent", "PaperAgentFirmware/1.5.0")];
+    assert_eq!(b.request("GET", "/api/picture", Value::Null, "127.0.0.1", &about).await.0, StatusCode::OK);
+    assert_eq!(screens(json!({"operation": "remove", "id": "e8f60a123456"})).await.0, 200);
+    assert_eq!(b.request("GET", "/api/picture", Value::Null, "127.0.0.1", &about).await.0, StatusCode::GONE);
+    let (address, screen) = lost_screen("e8f60a123456").await;
+    let answer = screens(json!({"operation": "find", "address": address})).await.1;
+    assert_eq!((answer["found"].as_array().unwrap().len(), &answer["found"][0]["state"]), (1, &json!("free")));
+    body["address"] = json!(address);
+    assert_eq!(screens(body.clone()).await.0, 200);
+    assert_eq!(screen.await.unwrap(), format!("e8f60a123456 8765 {agent}"));
+    assert_eq!(b.request("GET", "/api/picture", Value::Null, "127.0.0.1", &about).await.0, StatusCode::OK);
+    for bad in [json!({"operation": "add", "id": "<x>"}), json!({"operation": "sell"})] {
+        assert_eq!(screens(bad.clone()).await.0, 400, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn remotes_have_their_own_keys() {
     let remotes = json!([
-        {"address": "AA:BB:CC:DD:EE:FF", "name": "小米蓝牙语音遥控器", "keys": {"KEY_TV": "open_clock"},
-         "hold": {"KEY_HOMEPAGE": "open_music"}},
+        {"address": "AA:BB:CC:DD:EE:FF", "name": "小米蓝牙语音遥控器", "keys": {"KEY_TV": "tv"}},
         {"address": "input:2.4G Receiver", "name": "客厅", "keys": {"KEY_TV": "open_assets"}}]);
     let b = Bench::new(json!({"remotes": remotes})).await;
     let page = async || {
@@ -177,19 +311,17 @@ async fn remotes_have_their_own_keys_and_long_presses() {
         b.core.on_key(address, key, 0);
     };
     press("AA:BB:CC:DD:EE:FF", "KEY_TV");
-    assert_eq!(page().await, "clock");
+    assert_eq!(page().await, "music");
     press("input:2.4G Receiver", "KEY_TV");
     assert_eq!(page().await, "assets");
-    // A short press of a key with two meanings acts when the key comes up.
+    // A key acts when it goes down, and only once however long it is held.
     b.core.on_key("AA:BB:CC:DD:EE:FF", "KEY_HOMEPAGE", 1);
-    assert_eq!(page().await, "assets");
-    b.core.on_key("AA:BB:CC:DD:EE:FF", "KEY_HOMEPAGE", 0);
     assert_eq!(page().await, "home");
-    b.core.on_key("AA:BB:CC:DD:EE:FF", "KEY_HOMEPAGE", 1);
-    tokio::time::sleep(Duration::from_millis(560)).await;
+    b.core.action("", "open_music", false).await.unwrap();
+    for value in [2, 2, 0] {
+        b.core.on_key("AA:BB:CC:DD:EE:FF", "KEY_HOMEPAGE", value);
+    }
     assert_eq!(page().await, "music");
-    b.core.on_key("AA:BB:CC:DD:EE:FF", "KEY_HOMEPAGE", 0);
-    assert_eq!(page().await, "music", "letting go does nothing more");
     // The keys of a real Xiaomi remote. Its voice key is a key as well, but
     // must not turn a page while somebody starts to speak.
     b.core.on_key("AA:BB:CC:DD:EE:FF", "KEY_F5", 1);
@@ -197,16 +329,18 @@ async fn remotes_have_their_own_keys_and_long_presses() {
     press("AA:BB:CC:DD:EE:FF", "KEY_HOME");
     assert_eq!(page().await, "home");
     press("AA:BB:CC:DD:EE:FF", "KEY_GRAVE");
-    assert_eq!(page().await, "clock");
+    assert_eq!(page().await, "music");
     let state = b.api("GET", "/api/state", Value::Null).await.1;
     assert!(!state["remotes"][0]["seen"].as_array().unwrap().contains(&json!("KEY_F5")));
-    assert_eq!(state["remotes"][0]["names"]["KEY_GRAVE"], json!({"name": "TV", "usual": "tv"}));
+    assert_eq!(state["remotes"][0]["names"]["KEY_GRAVE"], json!({"name": "TV", "usual": "open_music"}));
+    assert_eq!(state["config"]["remotes"][0]["keys"], json!({}), "what the TV key was called before");
     assert_eq!(
         (state["remotes"][0]["last"].as_str(), state["remotes"][0]["presses"].as_u64()),
-        (Some("KEY_GRAVE"), Some(5))
+        (Some("KEY_GRAVE"), Some(4))
     );
     assert_eq!(state["remotes"][1]["names"]["KEY_TV"]["name"], "TV");
-    assert_eq!(state["config"]["remotes"][0]["model"], "xiaomi2");
+    let usual = |i: usize| state["remotes"][i]["usual"].as_array().unwrap().contains(&json!("KEY_GRAVE"));
+    assert!(usual(0) && !usual(1), "the name tells which keys to list");
     for bad in [
         json!([{"address": "x"}]),
         json!([{"address": "AA:BB:CC:DD:EE:FF", "keys": {"KEY_UP": "reboot"}}]),
@@ -215,7 +349,31 @@ async fn remotes_have_their_own_keys_and_long_presses() {
         assert_eq!(b.api("POST", "/api/config", json!({"remotes": bad})).await.0, 400, "{bad}");
     }
     let (_, list) = b.api("GET", "/api/remotes", Value::Null).await;
-    assert!(list["catalog"]["models"].as_array().unwrap().len() == 3 && list["catalog"]["actions"].is_array());
+    assert!(list["catalog"]["names"].is_object() && list["catalog"]["actions"].is_array());
+}
+
+#[tokio::test]
+async fn the_music_page_sets_the_volume_and_shows_folders() {
+    let b = Bench::new(json!({})).await;
+    let loudness = async || b.api("GET", "/api/state", Value::Null).await.1["loudness"].clone();
+    assert!(loudness().await.is_null(), "nobody has asked yet");
+    let volume = async |body: Value| b.api("POST", "/api/music/volume", body).await;
+    assert_eq!(volume(json!({})).await, (StatusCode::OK, json!({"percent": 50, "muted": false})));
+    for (percent, after) in [(35, 35), (400, 100), (60, 60)] {
+        assert_eq!(volume(json!({"percent": percent})).await.1["percent"], after);
+        assert_eq!(loudness().await["percent"], after);
+    }
+    // Keys change it as well. The page is told.
+    b.core.action("", "volume_up", false).await.unwrap();
+    b.core.action("", "mute", false).await.unwrap();
+    assert_eq!(loudness().await, json!({"percent": 65, "muted": true}));
+    assert_eq!(volume(json!({"percent": 40})).await.1, json!({"percent": 40, "muted": false}));
+
+    let folders = async |path: &str| b.api("GET", &format!("/api/music/folders?q={path}"), Value::Null).await;
+    let (status, start) = folders("").await;
+    assert_eq!((status, &start["path"], &start["parent"]), (StatusCode::OK, &json!(""), &Value::Null));
+    assert!(start["folders"].is_array());
+    assert_eq!(folders("/proc").await.0, 400, "nothing but folders of the user");
 }
 
 #[tokio::test]
@@ -423,9 +581,9 @@ async fn own_prices_come_from_any_address() {
 async fn the_memory_is_searched_like_the_assistant_does() {
     let b = Bench::new(json!({"memory_enabled": true})).await;
     for i in 0..25 {
-        b.core.memory.append(&format!("第 {i} 个问题"), "回答").unwrap();
+        b.core.memory.append(&format!("第 {i} 个问题"), "回答", false).unwrap();
     }
-    b.core.memory.append("我把车停在了地下二层", "好的。").unwrap();
+    b.core.memory.append("我把车停在了地下二层", "好的。", false).unwrap();
     let page = b.api("GET", "/api/memory", Value::Null).await.1;
     assert_eq!((page["turns"].as_array().unwrap().len(), &page["total"]), (20, &json!(26)));
     assert_eq!(page["turns"][0]["transcript"], "我把车停在了地下二层", "the latest comes first");
@@ -506,4 +664,126 @@ async fn quotes_arrive_while_somebody_looks() {
             !b.mock.asked("/api/v1/history").is_empty()
         }
     );
+}
+
+/// Everything a browser sends with a request, after it got a cookie.
+fn with_cookie(headers: &axum::http::HeaderMap) -> String {
+    headers["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_computer_without_a_desktop_asks_everybody_for_a_password() {
+    let b = Bench::on_a_server(json!({})).await;
+    let (phone, own) = ("192.168.1.30", "127.0.0.1");
+    let settings = b.core.app();
+    assert!(settings.server && settings.lan && settings.web_control, "there is no other way in");
+    let text = |body: Vec<u8>| String::from_utf8(body).unwrap();
+
+    // Until there is a password, the page only offers to choose one, even on the computer itself.
+    for peer in [phone, own] {
+        let (status, headers, page) = b.request("GET", "/", Value::Null, peer, &[]).await;
+        assert!(status == 200 && text(page).contains("/static/login.js"), "{peer}");
+        assert!(headers["cache-control"] == "no-store" && headers.contains_key("content-security-policy"));
+        for path in ["/api/state", "/api/app", "/api/memory", "/api/app/log", "/api/preview.png"] {
+            assert_eq!(b.request("GET", path, Value::Null, peer, &[]).await.0, StatusCode::UNAUTHORIZED, "{path}");
+        }
+        let change = b.request("POST", "/api/config", json!({"memory_enabled": true}), peer, &[]).await;
+        assert_eq!(change.0, StatusCode::UNAUTHORIZED);
+    }
+    for path in ["/static/style.css", "/static/login.js", "/static/icon.svg"] {
+        assert_eq!(b.request("GET", path, Value::Null, phone, &[]).await.0, 200, "{path}");
+    }
+    let state = async |peer: &str, headers: &[(&str, &str)]| {
+        let (_, _, body) = b.request("GET", "/api/login", Value::Null, peer, headers).await;
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+    assert_eq!(state(phone, &[]).await, json!({"open": false, "new": true}));
+
+    // Nobody from the Internet may be the first, nor a page that was pointed at this address.
+    let enter = async |password: &str, peer: &str, headers: &[(&str, &str)]| {
+        let data = json!({"password": password, "zone": "Asia/Nowhere"});
+        b.request("POST", "/api/login", data, peer, headers).await
+    };
+    let (status, _, body) = enter("long enough", "8.8.8.8", &[]).await;
+    assert!(status == 400 && text(body).contains("局域网"));
+    assert_eq!(enter("long enough", own, &[("x-forwarded-for", "8.8.8.8")]).await.0, 400);
+    assert_eq!(enter("long enough", phone, &[("host", "evil.example")]).await.0, 400);
+    assert_eq!(enter("long enough", phone, &[("origin", "http://evil.example")]).await.0, 403);
+    assert!(!b.app.login.is_set());
+
+    let (status, headers, _) = enter("long enough", phone, &[]).await;
+    assert_eq!(status, 200);
+    let sent = headers["set-cookie"].to_str().unwrap();
+    assert!(sent.contains("HttpOnly") && sent.contains("SameSite=Lax"), "{sent}");
+    let cookie = with_cookie(&headers);
+    let signed = [("cookie", cookie.as_str())];
+    assert_eq!(state(phone, &signed).await, json!({"open": true, "new": false}));
+    let (_, _, page) = b.request("GET", "/", Value::Null, phone, &signed).await;
+    assert!(text(page).contains("/static/page.js"));
+    let (_, _, info) = b.request("GET", "/api/app", Value::Null, phone, &signed).await;
+    let info: Value = serde_json::from_slice(&info).unwrap();
+    assert!(info["password"] == true && info["settings"]["server"] == true, "{info}");
+    // A zone that does not exist is no reason to refuse the password, but cannot be chosen.
+    assert_eq!(b.core.app().time_zone, "");
+    let zone = async |name: &str| b.request("POST", "/api/app", json!({"time_zone": name}), phone, &signed).await.0;
+    assert_eq!((zone("Asia/Nowhere").await, zone("").await), (StatusCode::BAD_REQUEST, StatusCode::OK));
+    // With a password the name in the address does not matter any more.
+    assert_eq!(state(phone, &[signed[0], ("host", "paper.example.com")]).await["open"], true);
+
+    // The network stays open whatever is asked for, or nobody would get in again.
+    let closed = json!({"lan": false, "web_control": false});
+    assert_eq!(b.request("POST", "/api/app", closed, phone, &signed).await.0, 200);
+    assert!(b.core.app().lan && b.core.app().web_control);
+    // Neither windows nor updates exist here, and nothing would start this one again.
+    for action in ["quit", "open", "restart"] {
+        let status = b.request("POST", "/api/app/action", json!({"action": action}), phone, &signed).await.0;
+        assert!(status.is_client_error() || status.is_server_error(), "{action}");
+    }
+    assert_eq!(b.request("POST", "/api/app/update", json!({}), phone, &signed).await.0, 403);
+
+    // Somebody else needs the password, and signs out alone.
+    assert_eq!(enter("a wrong one", "192.168.1.31", &[]).await.0, 400);
+    let (_, headers, _) = enter("long enough", "192.168.1.31", &[]).await;
+    let other = with_cookie(&headers);
+    let post =
+        async |path: &str, body: Value, cookie: &str| b.request("POST", path, body, phone, &[("cookie", cookie)]).await;
+    assert_eq!(post("/api/login/leave", json!({}), &other).await.0, 200);
+    assert_eq!(state(phone, &[("cookie", &other)]).await["open"], false);
+    // Who uses a browser that was left open does not know the password.
+    let wanted = json!({"old": "a guess", "password": "another one"});
+    assert_eq!(post("/api/login/password", wanted, &cookie).await.0, 400);
+    let wanted = json!({"old": "long enough", "password": "another one"});
+    let (status, headers, _) = post("/api/login/password", wanted, &cookie).await;
+    assert_eq!((status, state(phone, &signed).await["open"].clone()), (StatusCode::OK, json!(false)));
+    assert_eq!(state(phone, &[("cookie", &with_cookie(&headers))]).await["open"], true);
+
+    // Screens do not sign in. They are let in by adding them.
+    let (status, headers, _) = b.request("GET", "/api/picture?after=-1", Value::Null, "192.168.1.50", &[]).await;
+    assert_eq!((status, headers["x-screen"].to_str().unwrap()), (StatusCode::FORBIDDEN, "waiting"));
+}
+
+#[tokio::test]
+async fn a_desktop_may_ask_other_devices_for_a_password() {
+    let b = Bench::new(json!({})).await;
+    let phone = "192.168.1.30";
+    let open = async |peer: &str, headers: &[(&str, &str)]| {
+        b.request("GET", "/api/state", Value::Null, peer, headers).await.0.as_u16()
+    };
+    assert_eq!((open("127.0.0.1", &[]).await, open(phone, &[]).await), (200, 403));
+    // A program here that passes requests on speaks for others.
+    assert_eq!(open("127.0.0.1", &[("x-forwarded-for", "8.8.8.8")]).await, 403);
+    b.api("POST", "/api/app", json!({"web_control": true})).await;
+    assert_eq!(open(phone, &[]).await, 200);
+    // Signing in is not the way to choose the first password here.
+    let first = json!({"password": "long enough"});
+    assert_eq!(b.request("POST", "/api/login", first.clone(), phone, &[]).await.0, 400);
+
+    assert_eq!(b.api("POST", "/api/login/password", first.clone()).await.0, 200);
+    assert_eq!((open("127.0.0.1", &[]).await, open(phone, &[]).await), (200, 401));
+    let (_, headers, _) = b.request("POST", "/api/login", first, phone, &[]).await;
+    assert_eq!(open(phone, &[("cookie", &with_cookie(&headers))]).await, 200);
+    // Its own user may change it without the old one, or do without.
+    assert_eq!(b.api("POST", "/api/login/password", json!({"password": "short"})).await.0, 400);
+    assert_eq!(b.api("POST", "/api/login/password", json!({"password": ""})).await.0, 200);
+    assert_eq!(open(phone, &[]).await, 200);
 }

@@ -438,7 +438,7 @@ impl Manager {
     /// Ask a service for its tools and keep the answer.
     async fn load(&self, id: &str) {
         let found = self.discover(id).await;
-        let now = jiff::ZonedDateTime::now().strftime("%m-%d %H:%M").to_string();
+        let now = crate::localtime::now().strftime("%m-%d %H:%M").to_string();
         let result = self.update(id, |e| {
             match found {
                 Ok((tools, sse)) => {
@@ -554,7 +554,7 @@ impl Manager {
         }
         let entry = servers.iter().find(|(key, _)| *key == bound.server).map(|(_, e)| e).expect("bound service exists");
         let result = self.call(&bound.server, entry.target()?, &bound.tool, arguments).await;
-        let now = jiff::ZonedDateTime::now().strftime("%H:%M:%S").to_string();
+        let now = crate::localtime::now().strftime("%H:%M:%S").to_string();
         let outcome = if result.is_ok() { "成功" } else { "失败" };
         self.statuses.lock().insert(bound.server, format!("{now} 调用 {} {outcome}", bound.tool));
         result

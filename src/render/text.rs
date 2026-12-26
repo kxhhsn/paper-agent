@@ -1,4 +1,4 @@
-//! Fonts, glyph cache and text layout for the 960×540 panel.
+//! Fonts, glyph cache and text layout.
 //!
 //! Chinese text uses the system's font in its Simplified Chinese variant; the
 //! large digits come from a small bundled font so that every platform shows
@@ -114,8 +114,9 @@ fn map_file(path: &FilePath) -> Option<&'static [u8]> {
     Some(Box::leak(Box::new(map)))
 }
 
-/// Pick the Simplified Chinese member of a collection when there is one.
-fn choose(data: &'static [u8], index: Option<u32>) -> Option<FontRef<'static>> {
+/// Pick the Simplified Chinese member of a collection when there is one, in
+/// the weight that comes closest.
+fn choose(data: &'static [u8], index: Option<u32>, is_bold: bool) -> Option<FontRef<'static>> {
     let file = FileRef::new(data).ok()?;
     if let Some(index) = index {
         return FontRef::from_index(data, index).ok();
@@ -124,12 +125,19 @@ fn choose(data: &'static [u8], index: Option<u32>) -> Option<FontRef<'static>> {
     let family = |font: &FontRef<'static>| {
         font.localized_strings(StringId::FAMILY_NAME).english_or_first().map(|s| s.to_string()).unwrap_or_default()
     };
-    let preferred = fonts.iter().position(|f| {
-        let name = family(f);
-        !name.contains("Mono") && (name.contains(" SC") || name.contains(" CN") || name.contains("GB"))
-    });
-    let index = preferred.unwrap_or(0);
-    fonts.into_iter().nth(index)
+    let fits = |font: &&FontRef<'static>| {
+        let name = family(font);
+        let chinese = name.contains(" SC") || name.contains(" CN") || name.contains("GB");
+        // Apple's names with a dot are meant for its own programs.
+        chinese && !name.contains("Mono") && !name.starts_with('.')
+    };
+    let off = |font: &FontRef<'static>| (font.attributes().weight.value() - weight(is_bold)).abs();
+    let preferred = fonts.iter().filter(fits).min_by(|a, b| off(a).total_cmp(&off(b)));
+    preferred.or(fonts.first()).cloned()
+}
+
+fn weight(is_bold: bool) -> f32 {
+    if is_bold { 700.0 } else { 400.0 }
 }
 
 #[cfg(target_os = "linux")]
@@ -148,6 +156,10 @@ fn candidates(is_bold: bool) -> Vec<PathBuf> {
         list.push(PathBuf::from(format!("{dir}/NotoSansSC-{weight}.otf")));
     }
     list.push(PathBuf::from("/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc"));
+    // The package for computers without a desktop brings its own, because those have none.
+    if let Some(folder) = crate::paths::program().as_deref().and_then(FilePath::parent) {
+        list.extend(["../share/paper-agent", "."].map(|own| folder.join(own).join(format!("NotoSansSC-{weight}.otf"))));
+    }
     list
 }
 
@@ -161,12 +173,9 @@ fn candidates(is_bold: bool) -> Vec<PathBuf> {
 
 #[cfg(target_os = "macos")]
 fn candidates(is_bold: bool) -> Vec<PathBuf> {
-    let names: &[&str] = if is_bold {
-        &["STHeiti Medium.ttc", "Hiragino Sans GB.ttc", "PingFang.ttc"]
-    } else {
-        &["Hiragino Sans GB.ttc", "STHeiti Light.ttc", "PingFang.ttc"]
-    };
-    names.iter().map(|n| PathBuf::from("/System/Library/Fonts").join(n)).collect()
+    // One family for both weights. PingFang only comes in a format of Apple's own.
+    let other = if is_bold { "STHeiti Medium.ttc" } else { "STHeiti Light.ttc" };
+    ["Hiragino Sans GB.ttc", other].map(|n| PathBuf::from("/System/Library/Fonts").join(n)).to_vec()
 }
 
 /// Ask fontconfig; only needed when no usual location matched.
@@ -179,6 +188,15 @@ fn system_match(pattern: &str) -> Option<(PathBuf, u32)> {
     let (path, index) = text.split_once('\n')?;
     // The upper half of a fontconfig index names a variable font instance.
     Some((PathBuf::from(path), index.trim().parse::<u32>().unwrap_or(0) & 0xffff))
+}
+
+/// Whether a line may end between two characters: not inside a word, and not
+/// so that a mark is torn from what it belongs to.
+fn may_break(last: char, next: char) -> bool {
+    let closes = "，。、；：？！…）》〉」』】”’％°,.;:?!)]}%".contains(next);
+    let opens = "（《〈「『【“‘([{".contains(last);
+    let word = |ch: char| !ch.is_whitespace() && (ch as u32) < 0x2e80 && !"-/—…”’".contains(ch);
+    !closes && !opens && !(word(last) && word(next))
 }
 
 impl Fonts {
@@ -201,7 +219,7 @@ impl Fonts {
                 system_match(&format!("sans:lang=zh-cn:{weight}")).map(|(p, i)| (p, Some(i)))
             });
             if let Some((path, index)) = source {
-                let font = map_file(&path).and_then(|data| choose(data, index));
+                let font = map_file(&path).and_then(|data| choose(data, index, is_bold));
                 found[slot] = fonts.add(font, is_bold);
                 info!("看板字体：{}", path.display());
             }
@@ -222,7 +240,7 @@ impl Fonts {
 
     fn add(&mut self, font: Option<FontRef<'static>>, is_bold: bool) -> Option<usize> {
         let font = font?;
-        let location = font.axes().location([("wght", if is_bold { 700.0 } else { 400.0 })]);
+        let location = font.axes().location([("wght", weight(is_bold))]);
         self.faces.push(Face { font, location });
         Some(self.faces.len() - 1)
     }
@@ -242,7 +260,7 @@ impl Fonts {
                 "/System/Library/Fonts/Apple Symbols.ttf",
             ];
             for path in paths {
-                if let Some(i) = map_file(FilePath::new(path)).and_then(|d| self.add(choose(d, None), false)) {
+                if let Some(i) = map_file(FilePath::new(path)).and_then(|d| self.add(choose(d, None, false), false)) {
                     extra.push(i);
                 }
             }
@@ -372,20 +390,26 @@ impl Fonts {
         (self.fit(text, style, width), style)
     }
 
-    /// Break text into at most `limit` lines.
+    /// Break text into at most `limit` lines, between words where possible.
     pub fn lines(&mut self, text: &str, style: Style, width: i32, limit: usize) -> Vec<String> {
         let mut out = Vec::new();
         let mut line = String::new();
         let mut used = 0;
+        // Where the line can be broken best.
+        let mut place = 0;
         for ch in text.chars() {
             let advance = self.advance(style, ch);
+            if line.chars().last().is_some_and(|last| may_break(last, ch)) {
+                place = line.len();
+            }
             if ch == '\n' || used + advance > width {
-                out.push(std::mem::take(&mut line));
-                used = 0;
+                let begun = if ch == '\n' || ch == ' ' || place == 0 { String::new() } else { line.split_off(place) };
+                out.push(std::mem::replace(&mut line, begun).trim_end().to_string());
                 if out.len() >= limit {
                     return out;
                 }
-                if ch == '\n' {
+                (used, place) = (self.width(&line, style), 0);
+                if ch == '\n' || ch == ' ' {
                     continue;
                 }
             }
@@ -449,6 +473,28 @@ mod tests {
         assert!(text == "ABCDEFGH" && smaller.size < 40);
         assert_eq!(fonts.lines("AB\nCD", style, 100, 5), ["AB", "CD"]);
         assert_eq!(fonts.lines("ABCDEFGHIJKLMNOP", style, 60, 2).len(), 2);
+    }
+
+    #[test]
+    fn lines_end_where_a_reader_expects_it() {
+        let mut fonts = Fonts::load();
+        // All digits of this font are equally wide.
+        let width = fonts.width("0", digits(20));
+        let mut lines = |text: &str, count: i32| fonts.lines(text, digits(20), count * width, 9);
+        assert_eq!(lines("000 111 22", 6), ["000", "111 22"]);
+        assert_eq!(lines("000000 1", 6), ["000000", "1"]);
+        assert_eq!(lines("00\n\n1", 6), ["00", "", "1"]);
+        // A word that is longer than a line has to be cut somewhere.
+        assert_eq!(lines("00000000", 6), ["000000", "00"]);
+        if !fonts.has_chinese {
+            return;
+        }
+        let mut lines = |text: &str, count: i32| fonts.lines(text, regular(20), count * 20, 9);
+        assert_eq!(lines("今天出门要带伞。", 7), ["今天出门要带", "伞。"]);
+        // An opening mark goes along, and a closing one is never first.
+        assert_eq!(lines("他说：“好的”，走了", 4), ["他说：", "“好", "的”，走", "了"]);
+        assert_eq!(lines("放一首 Bohemian Rhapsody", 6), ["放一首", "Bohemian", "Rhapsody"]);
+        assert_eq!(lines("一二三四五六", 3), ["一二三", "四五六"]);
     }
 
     #[test]

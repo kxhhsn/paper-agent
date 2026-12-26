@@ -240,91 +240,120 @@ fn count(text: &str) -> Option<i64> {
 
 /// The time a sentence speaks about, always in the past.
 pub fn span(text: &str, now: &Zoned) -> Option<Span> {
-    let today = now.date();
-    let back = |days: i64| today.saturating_sub(days.days());
-    let monday = back(today.weekday().to_monday_zero_offset() as i64);
-    let days = |first: Date, count: i64| {
-        let at = |date: Date| date.to_zoned_datetime(now.time_zone().clone()).ok().map(|t| t.timestamp().as_second());
-        Some(Span { from: at(first)?, to: at(first.saturating_add(count.days()))? })
-    };
-    // Evenings and mornings are narrowed down below.
-    let day = |first: Date| {
-        let whole = days(first, 1)?;
-        let hours = |from: i64, to: i64| Some(Span { from: whole.from + from * 3600, to: whole.from + to * 3600 });
-        let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
-        match () {
-            _ if has(&["晚上", "昨晚", "今晚", "夜里"]) => hours(17, 29),
-            _ if has(&["早上", "今早", "上午", "早晨"]) => hours(4, 12),
-            _ if has(&["中午"]) => hours(11, 14),
-            _ if has(&["下午", "傍晚"]) => hours(12, 19),
-            _ => Some(whole),
-        }
-    };
-    let has = |word: &str| text.contains(word);
-    let width = |unit: &str| {
-        if unit == "天" {
-            1
-        } else if unit.ends_with('月') {
-            30
-        } else {
-            7
-        }
+    let calendar = Calendar { text, now, today: now.date() };
+    let (today, back) = (calendar.today, |days| calendar.back(days));
+    let width = |unit: &str| match unit {
+        "天" => 1,
+        _ if unit.ends_with('月') => 30,
+        _ => 7,
     };
     if let Some(found) = AGO.captures(text) {
         let ago = count(&found[1])? * width(&found[2]);
         // “两周前” is not meant to the day.
         let around = if &found[2] == "天" { 0 } else { width(&found[2]) / 2 };
-        return if around == 0 { day(back(ago)) } else { days(back(ago + around), 2 * around + 1) };
+        return if around == 0 { calendar.day(back(ago)) } else { calendar.days(back(ago + around), 2 * around + 1) };
     }
     if let Some(found) = LATELY.captures(text) {
         let length = count(&found[1])? * width(&found[2]);
-        return days(back(length - 1), length);
+        return calendar.days(back(length - 1), length);
     }
     if let Some(found) = WEEKDAY.captures(text) {
-        let offset = "一二三四五六日".chars().position(|c| found[2].starts_with(c)).unwrap_or(6) as i64;
-        let weeks = match found.get(1).map(|m| m.as_str()) {
-            Some("上上") => 2,
-            Some("上") => 1,
-            Some(_) => 0,
-            // Without a word the last such day is meant.
-            None => i64::from(offset > today.weekday().to_monday_zero_offset() as i64),
-        };
-        return day(monday.saturating_add((offset - weeks * 7).days()));
+        return calendar.weekday(found.get(1).map(|m| m.as_str()), &found[2]);
     }
     if let Some(found) = DATE.captures(text) {
         let number = |i: usize| found.get(i).and_then(|m| count(m.as_str()));
-        let date = number(2)? as i8;
         let month = number(1).map_or(today.month(), |m| m as i8);
-        let mut date = Date::new(today.year(), month, date).ok()?;
+        let mut date = Date::new(today.year(), month, number(2)? as i8).ok()?;
         if date > today {
             let earlier = if found.get(1).is_some() { 12.months() } else { 1.month() };
             date = date.saturating_sub(earlier);
         }
-        return day(date);
+        return calendar.day(date);
     }
-    let months = |first: Date| {
-        let first = first.first_of_month();
-        days(first, first.days_in_month() as i64)
-    };
     if let Some(found) = MONTH.captures(text) {
         let first = Date::new(today.year(), count(&found[1])? as i8, 1).ok()?;
-        return months(if first > today { first.saturating_sub(1.year()) } else { first });
+        return calendar.month(if first > today { first.saturating_sub(1.year()) } else { first });
     }
-    match () {
-        _ if has("大前天") => day(back(3)),
-        _ if has("前天") => day(back(2)),
-        _ if has("昨天") || has("昨晚") => day(back(1)),
-        _ if has("今天") || has("今早") || has("今晚") => day(today),
-        _ if has("这几天") || has("前几天") => days(back(6), 7),
-        _ if has("上上周") || has("上上个星期") => days(monday.saturating_sub(14.days()), 7),
-        _ if has("上周") || has("上个星期") || has("上星期") || has("上礼拜") => {
-            days(monday.saturating_sub(7.days()), 7)
+    calendar.named()
+}
+
+/// Turns the words for a time into one, seen from now.
+struct Calendar<'a> {
+    text: &'a str,
+    now: &'a Zoned,
+    today: Date,
+}
+
+impl Calendar<'_> {
+    fn has(&self, words: &[&str]) -> bool {
+        words.iter().any(|w| self.text.contains(w))
+    }
+
+    fn back(&self, days: i64) -> Date {
+        self.today.saturating_sub(days.days())
+    }
+
+    fn monday(&self) -> Date {
+        self.back(self.today.weekday().to_monday_zero_offset() as i64)
+    }
+
+    /// So many days from the first one on.
+    fn days(&self, first: Date, count: i64) -> Option<Span> {
+        let zone = || self.now.time_zone().clone();
+        let at = |date: Date| date.to_zoned_datetime(zone()).ok().map(|t| t.timestamp().as_second());
+        Some(Span { from: at(first)?, to: at(first.saturating_add(count.days()))? })
+    }
+
+    /// One day, or the part of it that is meant.
+    fn day(&self, date: Date) -> Option<Span> {
+        let whole = self.days(date, 1)?;
+        let (from, to) = match () {
+            _ if self.has(&["晚上", "昨晚", "今晚", "夜里"]) => (17, 29),
+            _ if self.has(&["早上", "今早", "上午", "早晨"]) => (4, 12),
+            _ if self.has(&["中午"]) => (11, 14),
+            _ if self.has(&["下午", "傍晚"]) => (12, 19),
+            _ => return Some(whole),
+        };
+        Some(Span { from: whole.from + from * 3600, to: whole.from + to * 3600 })
+    }
+
+    fn month(&self, date: Date) -> Option<Span> {
+        let first = date.first_of_month();
+        self.days(first, first.days_in_month() as i64)
+    }
+
+    /// “周三” or “上周三”.
+    fn weekday(&self, week: Option<&str>, name: &str) -> Option<Span> {
+        let offset = "一二三四五六日".chars().position(|c| name.starts_with(c)).unwrap_or(6) as i64;
+        let weeks = match week {
+            Some("上上") => 2,
+            Some("上") => 1,
+            Some(_) => 0,
+            // Without a word the last such day is meant.
+            None => i64::from(offset > self.today.weekday().to_monday_zero_offset() as i64),
+        };
+        self.day(self.monday().saturating_add((offset - weeks * 7).days()))
+    }
+
+    /// Words without a number.
+    fn named(&self) -> Option<Span> {
+        let (today, monday) = (self.today, self.monday());
+        match () {
+            _ if self.has(&["大前天"]) => self.day(self.back(3)),
+            _ if self.has(&["前天"]) => self.day(self.back(2)),
+            _ if self.has(&["昨天", "昨晚"]) => self.day(self.back(1)),
+            _ if self.has(&["今天", "今早", "今晚"]) => self.day(today),
+            _ if self.has(&["这几天", "前几天"]) => self.days(self.back(6), 7),
+            _ if self.has(&["上上周", "上上个星期"]) => self.days(monday.saturating_sub(14.days()), 7),
+            _ if self.has(&["上周", "上个星期", "上星期", "上礼拜"]) => {
+                self.days(monday.saturating_sub(7.days()), 7)
+            }
+            _ if self.has(&["这周", "本周", "这个星期", "这星期"]) => self.days(monday, 7),
+            _ if self.has(&["上个月"]) => self.month(today.first_of_month().saturating_sub(1.day())),
+            _ if self.has(&["这个月", "本月"]) => self.month(today),
+            _ if self.has(&["去年"]) => self.days(Date::new(today.year() - 1, 1, 1).ok()?, 366),
+            _ => None,
         }
-        _ if has("这周") || has("本周") || has("这个星期") || has("这星期") => days(monday, 7),
-        _ if has("上个月") => months(today.first_of_month().saturating_sub(1.day())),
-        _ if has("这个月") || has("本月") => months(today),
-        _ if has("去年") => days(Date::new(today.year() - 1, 1, 1).ok()?, 366),
-        _ => None,
     }
 }
 
@@ -360,8 +389,12 @@ mod tests {
     }
 
     fn memory() -> Context {
-        let turn =
-            |time: &str, user: &str, reply: &str| Turn { transcript: user.into(), reply: reply.into(), at: at(time) };
+        let turn = |time: &str, user: &str, reply: &str| Turn {
+            transcript: user.into(),
+            reply: reply.into(),
+            at: at(time),
+            done: false,
+        };
         Context {
             facts: vec!["我喜欢喝龙井茶".into(), "家里的 Wi-Fi 叫 Sunrise".into(), "女儿的生日是三月五号".into()],
             turns: vec![
@@ -451,7 +484,7 @@ mod tests {
         for i in 0..crate::memory::MAX_TURNS as i64 {
             let text = talk[i as usize % talk.len()];
             let reply = format!("这是第 {i} 次的回答，内容比问题要长一些，大概有四十个字左右，这样才像真的对话。");
-            long.turns.push(Turn { transcript: text.into(), reply, at: at("2026-12-23T20:00") + i });
+            long.turns.push(Turn { transcript: text.into(), reply, at: at("2026-12-23T20:00") + i, done: false });
         }
         let started = std::time::Instant::now();
         assert_eq!(search(&long, "车停在哪里", None, 5).turns[0].transcript, "我把车停在了地下二层 C 区");

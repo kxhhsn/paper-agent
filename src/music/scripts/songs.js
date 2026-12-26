@@ -11,6 +11,8 @@ const region = /所在(?:的)?地区(?:暂时)?(?:无法|不能|不可)使用|�
 const answer = {rows: [], login, region, blank: !body.trim(),
   empty: /未能找到相关搜索结果|暂无搜索结果|没有找到相关歌曲|未找到(?:相关)?结果/.test(body)};
 if (!doc) return answer;
+// Songs for members of the service carry a sign.
+const members = row => !!row?.querySelector('[class*="vip" i], [title="VIP"]');
 const all = path => [...doc.querySelectorAll(path)].slice(0, 100);
 const names = (row, path) => [...(row?.querySelectorAll(path) || [])].map(x => x.title || x.textContent.trim()).join(' / ');
 if (A.chart) {
@@ -19,10 +21,11 @@ if (A.chart) {
   for (const row of all(rows)) {
     const link = row.querySelector('a[href^="/song?id="], a[href*="/songDetail/"], a[href*="/mixsong/"]');
     if (!link) continue;
-    if (A.provider === 'kugou') answer.rows.push({name: row.title || link.title, href: link.href, length: text(row, '.pc_temp_time')});
-    else if (A.provider === 'qq') answer.rows.push({title: link.title || link.textContent.trim(), href: link.href, artist: names(row, '.songlist__artist a'),
+    const own = {members: members(row)};
+    if (A.provider === 'kugou') answer.rows.push({...own, name: row.title || link.title, href: link.href, length: text(row, '.pc_temp_time')});
+    else if (A.provider === 'qq') answer.rows.push({...own, title: link.title || link.textContent.trim(), href: link.href, artist: names(row, '.songlist__artist a'),
       length: text(row, '.songlist__time'), album: row.querySelector('a[href*="/albumDetail/"]')?.title || '', artwork: row.querySelector('a[href*="/albumDetail/"]')?.href || ''});
-    else answer.rows.push({title: row.querySelector('b[title]')?.title || '', href: link.href, artist: row.querySelector('td:last-child [title]')?.title || '',
+    else answer.rows.push({...own, title: row.querySelector('b[title]')?.title || '', href: link.href, artist: row.querySelector('td:last-child [title]')?.title || '',
       length: text(row, '.u-dur'), artwork: row.querySelector('[data-res-pic]')?.dataset.resPic || ''});
   }
   return answer;
@@ -39,12 +42,12 @@ for (const a of anchors) {
   if (!a.textContent.trim()) continue;
   if (A.provider === 'kugou') {
     const row = a.closest('li');
-    answer.rows.push({name: a.title || a.textContent.trim(), album: text(row, '.album_name'), length: text(row, '.width_t_li')});
+    answer.rows.push({members: members(row), name: a.title || a.textContent.trim(), album: text(row, '.album_name'), length: text(row, '.width_t_li')});
   } else {
     const row = a.closest('.songlist__item, .item, tr, li, [class*="song-item"], [class*="songItem"]');
     const artist = text(row, '.songlist__artist, [class*="artist"], [class*="singer"]') ||
       [...(row?.querySelectorAll('a[href*="/artist?id="], a[href*="/singerDetail/"]') || [])].map(x => x.textContent.trim()).join(' / ');
-    answer.rows.push({title: a.textContent.trim(), artist, href: a.href,
+    answer.rows.push({members: members(row), title: a.textContent.trim(), artist, href: a.href,
       album: text(row, 'a[href*="/album?id="], a[href*="/albumDetail/"], .songlist__album'),
       length: text(row, '.songlist__time, .time, [class*="duration"]')});
   }

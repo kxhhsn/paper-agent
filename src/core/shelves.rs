@@ -17,15 +17,16 @@ use super::music::Found;
 use super::pages::{Page, View, turn};
 use super::{Core, State};
 use crate::config::Config;
-use crate::covers;
 use crate::music::library::LocalTrack;
 use crate::music::online::{OnlineTrack, Provider};
-use crate::music::player::cover_path;
 use crate::music::radio;
+use crate::render::Panel;
 use crate::render::pages::LIST_ROWS;
 use crate::render::scene;
 use crate::util::{self, Res, input, platform};
 
+/// The official pages of these sources are shown in a hidden window.
+pub(super) const NO_DESKTOP: &str = "网易云、QQ 与酷狗音乐通过官方网页播放，没有桌面的主机不能使用。";
 const NO_SERVER: &str = "还没有设置音乐服务器。请在控制页的“音乐 - 音乐服务器”中填写地址、用户名和密码。";
 
 /// Somebody who looks for another source passes this one more quickly.
@@ -49,6 +50,11 @@ impl Shelf {
         if source == "local" { Some(Self::Local) } else { Provider::parse(source).map(Self::Online) }
     }
 
+    /// Whether its songs only play in the web pages of the source.
+    pub fn is_web(self) -> bool {
+        matches!(self, Self::Online(provider) if provider.is_web())
+    }
+
     /// Also what was searched for.
     pub fn named(name: &str) -> Option<Self> {
         if name == "found" { Some(Self::Found) } else { Self::of(name) }
@@ -67,6 +73,19 @@ impl Shelf {
             Self::Found => "搜索结果",
             Self::Local => "本地音乐",
             Self::Online(provider) => provider.short(),
+        }
+    }
+
+    /// For a panel without much room.
+    fn brief(self) -> &'static str {
+        match self {
+            Self::Found => "搜索",
+            Self::Local => "本地",
+            Self::Online(Provider::Radio) => "电台",
+            Self::Online(Provider::Server) => "服务器",
+            Self::Online(Provider::Netease) => "网易云",
+            Self::Online(Provider::Qq) => "QQ",
+            Self::Online(Provider::Kugou) => "酷狗",
         }
     }
 }
@@ -153,7 +172,8 @@ impl State {
         let found = (!self.found.is_empty()).then_some(Shelf::Found);
         let chosen = self.config.music_sources.iter().map(String::as_str);
         let others = USUAL.into_iter().filter(|source| !self.config.uses(source));
-        found.into_iter().chain(chosen.chain(others).filter_map(Shelf::of)).collect()
+        let usable = |shelf: &Shelf| !(self.app.server && shelf.is_web());
+        found.into_iter().chain(chosen.chain(others).filter_map(Shelf::of).filter(usable)).collect()
     }
 
     /// The shelf that is shown. Without a choice it is one that has songs.
@@ -201,32 +221,25 @@ impl State {
         }
     }
 
-    pub(super) fn list_scene(&self, view: &View, library: &Arc<Vec<LocalTrack>>, folder: bool) -> scene::List {
+    pub(super) fn list_scene(
+        &self, view: &View, library: &Arc<Vec<LocalTrack>>, folder: bool, panel: Panel,
+    ) -> scene::List {
         let shelves = self.shelves();
         let shelf = self.shelf(library);
         let songs = self.songs(shelf, library);
         let count = songs.len();
         let selected = view.song.min(count.saturating_sub(1));
-        let first = scene::window(selected, count, LIST_ROWS);
+        let fit = panel.list_rows();
+        let first = scene::window(selected, count, fit);
         let several = shelf == Shelf::Found;
-        let rows = (first..count.min(first + LIST_ROWS)).filter_map(|i| Some(songs.get(i)?.row(several))).collect();
+        let rows = (first..count.min(first + fit)).filter_map(|i| Some(songs.get(i)?.row(several))).collect();
         scene::List {
-            tabs: shelves.iter().map(|s| s.name()).collect(),
+            tabs: shelves.iter().map(|s| if panel == Panel::Note { s.brief() } else { s.name() }).collect(),
             tab: shelves.iter().position(|s| *s == shelf).unwrap_or(0),
             rows,
             selected: selected - first,
             place: (if count > 0 { selected + 1 } else { 0 }, count),
             message: if count == 0 { self.why_empty(shelf, folder) } else { self.list_message.clone() },
-            cover: scene::Cover(None),
-        }
-    }
-
-    pub(super) fn list_cover(
-        &self, view: &View, library: &Arc<Vec<LocalTrack>>, folder: &Path,
-    ) -> Option<covers::Source> {
-        match self.songs(self.shelf(library), library).get(view.song_cover)? {
-            Found::Local(t) => Some(covers::Source::Track(t.path)),
-            Found::Online(t) => Some(covers::Source::Picture(cover_path(folder, &t.id()))),
         }
     }
 
@@ -296,7 +309,11 @@ impl Core {
     /// Switch to a source the user named. Returns what to answer.
     pub fn use_source(&self, source: &str) -> Res<String> {
         let Some(shelf) = Shelf::of(source) else { return input("没有这个音源。") };
-        self.open_shelf(super::pages::SHARED, shelf);
+        if self.app().server && shelf.is_web() {
+            return platform(NO_DESKTOP);
+        }
+        let view = self.state.lock().here();
+        self.open_shelf(&view, shelf);
         let name = shelf.name();
         let server = shelf == Shelf::Online(Provider::Server);
         Ok(match shelf {
@@ -321,10 +338,8 @@ impl Core {
                 return;
             }
             v.song = position.unwrap_or(v.song).min(songs.len().saturating_sub(1));
-            (v.song_cover, v.song_cover_due) = (v.song, None);
             shelf
         };
-        self.fetch_list_cover();
         match shelf {
             Shelf::Local => self.rescan(),
             Shelf::Found => {}
@@ -372,7 +387,6 @@ impl Core {
                     }
                 }
             }
-            me.fetch_list_cover();
             me.touch();
             if provider.is_web() {
                 me.remember_charts();
@@ -474,10 +488,7 @@ impl Core {
         // The selection stays at its place on the page.
         let step = LIST_ROWS as isize * if forward { 1 } else { -1 };
         v.song = v.song.saturating_add_signed(step).min(count.saturating_sub(1));
-        v.song_cover_due = Some(std::time::Instant::now() + super::COVER_DELAY);
         s.list_message.clear();
-        drop(s);
-        self.wake.notify_one();
     }
 
     pub(super) fn list_length(&self) -> usize {

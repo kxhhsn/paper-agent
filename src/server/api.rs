@@ -15,17 +15,17 @@ use super::{Refusal, bytes};
 use crate::ai;
 use crate::app::App;
 use crate::config::{Role, Symbol, screen_id};
-use crate::core::ScreenInfo;
 use crate::core::pages::{SHARED, START};
 use crate::core::shelves::Shelf;
 use crate::core::tools::Outcome;
+use crate::core::{ScreenInfo, Standing};
 use crate::memory::Turn;
 use crate::music::online::Provider;
 use crate::queries;
 use crate::recall;
 use crate::remote::{self, profiles};
 use crate::sources;
-use crate::util::{Fail, chars, clip, printable};
+use crate::util::{Fail, chars, clip, printable, wall_clock};
 use crate::weather::places::{self, Place};
 use crate::{music, quotes};
 
@@ -68,16 +68,21 @@ pub async fn frame(
 ) -> Response {
     let info = screen_info(&headers);
     let screen = screen_name(&headers, peer);
+    if headers.contains_key("x-paper-ask") {
+        app.core.screen_returns(&screen);
+    }
     app.core.screen_seen(&screen, peer.ip(), info.clone());
     let query = query.unwrap_or_default();
     let number = |name: &str| query.split('&').find_map(|p| p.strip_prefix(name)).and_then(|v| v.parse::<i64>().ok());
     let known = number("after=");
     let deadline = Instant::now() + Duration::from_secs(number("wait=").unwrap_or(0).clamp(0, 12) as u64);
     let mut versions = app.core.versions();
-    let mut about = HeaderMap::new();
-    about.extend(app.core.app().id.parse().map(|id| (HeaderName::from_static("x-agent-id"), id)));
     let picture = loop {
         versions.borrow_and_update();
+        // It may have been removed while it waited.
+        if let Some(answer) = turned_away(app.core.standing(&screen)) {
+            return ([("x-clock", wall_clock().to_string())], answer).into_response();
+        }
         // The user may give this screen another page while it waits.
         let (picture, current) = app.core.show(&screen).await;
         if known != Some(current as i64) {
@@ -87,22 +92,42 @@ pub async fn frame(
         let over = Instant::now() >= deadline;
         if over || !matches!(tokio::time::timeout_at(deadline.into(), versions.changed()).await, Ok(Ok(()))) {
             app.core.screen_seen(&screen, peer.ip(), info);
-            about.insert("x-frame-version", current.into());
-            about.insert("x-idle", app.core.idle(&screen).into());
-            return (StatusCode::NOT_MODIFIED, about).into_response();
+            return (StatusCode::NOT_MODIFIED, about_picture(&app, &screen, current)).into_response();
         }
     };
     let frames = &app.core.frames;
-    let (kind, answer) = if uri.path() == "/api/screen.png" {
-        ("image/png", frames.png(&picture))
-    } else {
-        let answer = frames.answer(&picture, known.and_then(|v| v.try_into().ok()));
-        about.extend(answer.base.map(|base| (HeaderName::from_static("x-frame-base"), base.into())));
-        ("application/octet-stream", (answer.version, answer.body))
+    if uri.path() == "/api/screen.png" {
+        let (version, body) = frames.png(&picture);
+        return (about_picture(&app, &screen, version), bytes("image/png", body)).into_response();
+    }
+    let answer = frames.answer(&picture, known.and_then(|v| v.try_into().ok()));
+    let mut about = about_picture(&app, &screen, answer.version);
+    about.extend(answer.base.map(|base| (HeaderName::from_static("x-frame-base"), base.into())));
+    (about, bytes("application/octet-stream", answer.body)).into_response()
+}
+
+/// What a screen is told beside its picture: which one it is, how long nobody
+/// used it, the time for when it is alone, and whose it is.
+fn about_picture(app: &App, screen: &str, version: u64) -> HeaderMap {
+    let mut about = HeaderMap::new();
+    about.insert("x-frame-version", version.into());
+    about.insert("x-idle", app.core.idle(screen).into());
+    about.insert("x-clock", wall_clock().into());
+    about.extend(app.core.app().id.parse().map(|id| (HeaderName::from_static("x-agent-id"), id)));
+    about
+}
+
+/// What a screen gets that may not show anything. The user has to agree to
+/// every one, because whoever is in the network could ask.
+fn turned_away(standing: Standing) -> Option<Response> {
+    let (status, state, text) = match standing {
+        Standing::Added => return None,
+        Standing::Waiting => {
+            (StatusCode::FORBIDDEN, "waiting", "等待添加。请在电脑上的 Paper Agent“屏幕”页中点击“添加”。")
+        }
+        Standing::Refused => (StatusCode::GONE, "refused", "这块屏幕已从 Paper Agent 中移除。"),
     };
-    about.insert("x-frame-version", answer.0.into());
-    about.insert("x-idle", app.core.idle(&screen).into());
-    (about, bytes(kind, answer.1)).into_response()
+    Some((status, [("x-screen", state)], Json(json!({"error": text}))).into_response())
 }
 
 /// How a screen is told from others: by what it calls itself, or by its
@@ -148,29 +173,38 @@ pub async fn touch(
 ) -> Answer {
     let screen = if uri.path() == "/api/touch" {
         let screen = screen_name(&headers, peer);
-        app.core.screen_seen(&screen, peer.ip(), None);
+        if app.core.screen_seen(&screen, peer.ip(), None) != Standing::Added {
+            return Err(Fail::Input("这块屏幕还没有添加。".into()).into());
+        }
         screen
     } else {
         text(&data, "screen").to_string()
     };
     let view = app.core.view_of(&screen);
     let core = app.core.clone();
-    // Some screens have keys of their own.
-    let work = if let Some(key) = data["key"].as_str() {
-        let Some(key) = ["up", "down", "confirm"].into_iter().find(|known| *known == key) else {
-            return Err(Fail::Input("未知按键。".into()).into());
-        };
-        tokio::spawn(async move { core.on_wheel(&view, key).await })
-    } else if let (Some(x), Some(y)) = (data["x"].as_i64(), data["y"].as_i64()) {
-        let (x, y) = (x.clamp(-1, 5000) as i32, y.clamp(-1, 5000) as i32);
-        tokio::spawn(async move { core.on_touch(&view, x, y).await })
-    } else {
+    let (Some(x), Some(y)) = (data["x"].as_i64(), data["y"].as_i64()) else {
         return Err(Fail::Input("坐标越界".into()).into());
     };
+    let (x, y) = (x.clamp(-1, 5000) as i32, y.clamp(-1, 5000) as i32);
+    let work = tokio::spawn(async move { core.on_touch(&view, x, y).await });
     // A screen sends its next touch only after this answer, and a station or
     // the page of a music service may take many seconds.
     if let Ok(Ok(result)) = tokio::time::timeout(Duration::from_millis(500), work).await {
         result?;
+    }
+    done()
+}
+
+/// Look for screens in the network, and add or remove them.
+pub async fn screens(State(app): Shared, Json(data): Json<Value>) -> Answer {
+    match text(&data, "operation") {
+        "find" => {
+            let found = app.find_screens(text(&data, "address").trim()).await?;
+            return Ok(Json(json!({"found": found})));
+        }
+        "add" => app.add_screen(&data).await?,
+        "remove" => app.core.remove_screen(text(&data, "id"))?,
+        _ => return Err(Fail::Input("不支持此操作。".into()).into()),
     }
     done()
 }
@@ -373,8 +407,14 @@ pub async fn endpoints(State(app): Shared) -> Json<Value> {
 
 pub async fn endpoints_change(State(app): Shared, Json(data): Json<Value>) -> Answer {
     match text(&data, "operation") {
-        "save" => drop(app.core.queries.save(&data["item"])?),
-        "delete" => app.core.queries.delete(text(&data, "id"))?,
+        "save" => {
+            let saved = app.core.queries.save(&data["item"])?;
+            app.core.interface_changed(&saved.id)?;
+        }
+        "delete" => {
+            app.core.queries.delete(text(&data, "id"))?;
+            app.core.interface_changed(text(&data, "id"))?;
+        }
         _ => return Err(Fail::Input("不支持此操作。".into()).into()),
     }
     app.core.refresh_secrets();
@@ -412,7 +452,7 @@ pub async fn music_search(State(app): Shared, Json(data): Json<Value>) -> Answer
 
 pub async fn music_play(State(app): Shared, Json(data): Json<Value>) -> Answer {
     let shelf = Shelf::named(text(&data, "shelf"));
-    Ok(Json(json!({"message": app.core.select_track(text(&data, "id"), shelf).await?})))
+    Ok(Json(json!({"message": app.core.select_track(text(&data, "id"), shelf, None).await?})))
 }
 
 /// Go to another second of the song.
@@ -448,6 +488,21 @@ pub async fn music_cover(State(app): Shared) -> Response {
 
 pub async fn music_library(State(app): Shared, Query(words): Query<Words>) -> Json<Value> {
     Json(app.core.library_page(&words.q, words.from))
+}
+
+/// Folders to choose the music from. One on the network may not answer.
+pub async fn music_folders(State(_): Shared, Query(words): Query<Words>) -> Answer {
+    let work = tokio::task::spawn_blocking(move || music::folders::list(&words.q));
+    let Ok(Ok(listing)) = tokio::time::timeout(Duration::from_secs(8), work).await else {
+        return Err(Fail::Service("这个文件夹没有响应，请检查网络或磁盘。".into()).into());
+    };
+    Ok(Json(json!(listing?)))
+}
+
+/// How loud the music is, or how loud it shall be from now on.
+pub async fn music_volume(State(app): Shared, Json(data): Json<Value>) -> Answer {
+    let percent = data["percent"].as_u64().map(|percent| percent.min(100) as u8);
+    Ok(Json(json!(app.core.loudness(percent).await?)))
 }
 
 pub async fn music_browse(State(app): Shared, Json(data): Json<Value>) -> Answer {
@@ -503,7 +558,7 @@ const TURNS: usize = 20;
 /// the assistant does.
 pub async fn memory(State(app): Shared, Query(words): Query<Words>) -> Answer {
     let all = app.core.memory.all()?;
-    let now = jiff::ZonedDateTime::now();
+    let now = crate::localtime::now();
     let question = clip(words.q.trim(), 200);
     let (facts, turns, found) = if question.is_empty() {
         let turns: Vec<Turn> = all.turns.iter().rev().skip(words.from).take(TURNS).cloned().collect();

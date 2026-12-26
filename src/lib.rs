@@ -1,4 +1,4 @@
-//! Paper Agent: a desk dashboard and voice assistant for the M5Stack PaperS3.
+//! Paper Agent: a desk dashboard and voice assistant for e-paper displays.
 
 pub mod ai;
 pub mod app;
@@ -10,22 +10,27 @@ pub mod desktop;
 pub mod firmware;
 pub mod http;
 pub mod intents;
+pub mod localtime;
 pub mod logging;
 pub mod mcp;
 pub mod memory;
 pub mod music;
+pub mod note4;
+pub mod papers3;
 pub mod paths;
 pub mod prompts;
 pub mod proxy;
 pub mod queries;
 pub mod quotes;
 pub mod recall;
+pub mod releases;
 pub mod remote;
 pub mod render;
 pub mod server;
 pub mod settings;
 pub mod sound;
 pub mod sources;
+pub mod update;
 pub mod urls;
 pub mod util;
 pub mod weather;

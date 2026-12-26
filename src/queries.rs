@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::http::{self, Http};
+use crate::render::pages::number;
 use crate::urls;
 use crate::util::{self, Fail, Res, chars, clip, input};
 
@@ -87,6 +88,7 @@ impl Queries {
             let map = item.as_object_mut().expect("a structure");
             map.remove("secret");
             map.insert("secret_set".into(), json!(set));
+            map.insert("card".into(), json!(q.is_card()));
             item
         });
         Value::Array(items.collect())
@@ -254,6 +256,11 @@ impl Query {
         self.method != "POST"
     }
 
+    /// Whether it can be asked again and again to show its value.
+    pub fn is_card(&self) -> bool {
+        self.is_fixed() && self.is_read_only()
+    }
+
     /// Name under which a model sees this address. It changes with the
     /// configuration, which revokes choices made for an earlier version.
     pub fn alias(&self) -> String {
@@ -356,6 +363,29 @@ impl Query {
         })
     }
 
+    /// Only the chosen value, with the unit that follows it in the sentence.
+    pub fn short(&self, data: &Value) -> Option<String> {
+        const SIDES: [char; 12] = ['，', '。', '！', '；', '：', '、', ',', '.', ';', ':', '{', '('];
+        let value = match pick(data, &self.path)? {
+            // Nobody reads more than two decimals on a wall, and some services
+            // put their numbers into quotes.
+            Value::Number(n) => number(n.as_f64(), 2, ""),
+            Value::String(text) if !text.trim().is_empty() => {
+                let text = text.trim();
+                let long = text.split_once('.').is_some_and(|(_, rest)| rest.len() > 2);
+                text.parse().ok().filter(|_| long).map_or_else(|| text.into(), |n| number(Some(n), 2, ""))
+            }
+            Value::Bool(on) => if *on { "是" } else { "否" }.to_string(),
+            _ => return None,
+        };
+        let after = self.template.split_once("{value}").map_or("", |(_, after)| after);
+        let unit = after.split(SIDES).next().unwrap_or("").trim_end();
+        let unit = if chars(unit.trim()) <= 6 { unit } else { "" };
+        let text = format!("{value}{unit}");
+        let text = if self.secret.is_empty() { text } else { text.replace(&self.secret, "[已隐藏]") };
+        Some(clip(&text, 60).to_string())
+    }
+
     /// Put the chosen value into the sentence.
     pub fn answer(&self, data: &Value) -> Option<Answer> {
         let value = pick(data, &self.path)?;
@@ -435,6 +465,26 @@ mod tests {
         assert_eq!(says(&whole, json!("晴")), Some(Answer::Sentence("晴".into())));
         assert_eq!(says(&whole, json!({"a": 1})), Some(Answer::Data("{\"a\":1}".into())));
         assert_ne!(found.alias(), Query { url: "http://x/".into(), ..found.clone() }.alias());
+    }
+
+    #[test]
+    fn a_card_shows_the_value_with_its_unit() {
+        let short = |template: &str, value: Value| {
+            let item = item(json!({"path": "state", "template": template}));
+            check(&item, None).unwrap().short(&json!({"state": value}))
+        };
+        let shown = |template: &str, value: Value| short(template, value).unwrap();
+        assert_eq!(shown("{name}是 {value} 度", json!(23.456)), "23.46 度");
+        assert_eq!(shown("{name}是{value}%，空气很好。", json!("61.5")), "61.5%");
+        assert_eq!(shown("现在 {value}。", json!("-3.14159")), "-3.14");
+        assert_eq!(shown("", json!("1.2.10")), "1.2.10", "a version is no number");
+        assert_eq!(shown("{value}这后面是一句很长的话", json!(true)), "是");
+        assert_eq!([json!(null), json!(" "), json!([1])].map(|value| short("", value)), [None, None, None]);
+        // Asking for it again and again must not change anything.
+        let card =
+            |method: &str, url: &str| check(&item(json!({"method": method, "url": url})), None).unwrap().is_card();
+        assert!(card("GET", "https://example.com/state"));
+        assert!(!card("POST", "https://example.com/lamp") && !card("GET", "https://example.com/?q={{city}}"));
     }
 
     #[test]

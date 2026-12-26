@@ -155,6 +155,13 @@ pub fn is_token(text: &str, max: usize) -> bool {
     !text.is_empty() && text.len() <= max && text.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
+/// Seconds since 1970 as a clock on the wall shows them, for devices that do
+/// not know where they are.
+pub fn wall_clock() -> i64 {
+    let now = crate::localtime::now();
+    now.timestamp().as_second() + now.offset().seconds() as i64
+}
+
 pub fn unix_now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }

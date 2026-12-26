@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Make an application out of a finished build:
+# Make an application out of a finished build, and a disk image to install it from:
 # scripts/package_macos.sh <program> <version> <output folder>
+# LICENSES names a finished list of licences if there is no cargo here.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 program=$1; version=$2; out=$3; mkdir -p "$out"
@@ -8,7 +9,8 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 app="$work/Paper Agent.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources" "$work/icon.iconset"
 install -m755 "$program" "$app/MacOS/paper-agent"
-python3 scripts/licenses.py "$app/Resources/THIRD-PARTY-LICENSES.txt"
+if [ -n "${LICENSES:-}" ]; then cp "$LICENSES" "$app/Resources/THIRD-PARTY-LICENSES.txt"
+else python3 scripts/licenses.py "$app/Resources/THIRD-PARTY-LICENSES.txt"; fi
 cp LICENSE "$app/Resources/"
 for size in 16 32 128 256; do
   sips -z $size $size assets/icon/paper-agent-256.png --out "$work/icon.iconset/icon_${size}x$size.png" >/dev/null
@@ -28,12 +30,17 @@ cat > "$app/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
-  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>Paper Agent 需要和局域网里的屏幕通信。</string>
 </dict></plist>
 PLIST
 # Without any signature the program is refused on Apple processors.
 codesign --force --deep --sign - "$work/Paper Agent.app"
-ditto -c -k --keepParent "$work/Paper Agent.app" "$out/paper-agent-$version-macos.zip"
+# Dragging the application onto the folder beside it installs it.
+mkdir "$work/image"
+ditto "$work/Paper Agent.app" "$work/image/Paper Agent.app"
+ln -s /Applications "$work/image/Applications"
+hdiutil create -quiet -volname "Paper Agent $version" -srcfolder "$work/image" -fs HFS+ -format UDZO -imagekey zlib-level=9 \
+  -ov "$out/paper-agent-$version-macos-arm64.dmg"
 ls -l "$out"

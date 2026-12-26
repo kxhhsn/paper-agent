@@ -294,7 +294,9 @@ pub fn scene(shown: &[Quote], index: usize, error: &str, histories: &HashMap<Str
     }
     let index = index.min(shown.len() - 1);
     let q = &shown[index];
-    let first = |names: &[&str]| names.iter().map(|n| field(q, n)).find(|s| !s.is_empty());
+    let first = |q: &Quote, names: &[&str]| names.iter().map(|n| field(q, n)).find(|s| !s.is_empty());
+    let name = |q: &Quote| first(q, &["name", "symbol"]).unwrap_or_else(|| "--".into());
+    let stamp = first(q, &["updated_at", "timestamp"]).unwrap_or_else(|| error.to_string());
     let unit: Vec<String> = ["currency", "unit"].iter().map(|n| field(q, n)).filter(|s| !s.is_empty()).collect();
     let chart = histories.get(symbol(q)).map(|h| Chart {
         converted: h.status.as_deref() == Some("converted"),
@@ -309,17 +311,19 @@ pub fn scene(shown: &[Quote], index: usize, error: &str, histories: &HashMap<Str
     });
     scene::Assets::Quote(Box::new(scene::Quote {
         position: (index + 1, shown.len()),
-        name: first(&["name", "symbol"]).unwrap_or_else(|| "--".into()),
+        beside: scene::beside(&shown.iter().map(name).collect::<Vec<_>>(), index),
+        name: name(q),
         price: q.get("price").and_then(Value::as_f64),
         unit: unit.join(" / "),
         change: q.get("change_percent").and_then(Value::as_f64),
-        stamp: first(&["updated_at", "timestamp"]).unwrap_or_else(|| error.to_string()),
+        // Funds have a word instead of the time.
+        stamp: if stamp.ends_with(|c: char| c.is_ascii_digit()) { format!("{stamp} 更新") } else { stamp },
         chart: chart.unwrap_or_default(),
     }))
 }
 
 fn minute(time: i64) -> String {
-    let zone = jiff::tz::TimeZone::system();
+    let zone = crate::localtime::zone();
     jiff::Timestamp::from_second(time)
         .map(|t| t.to_zoned_datetime(zone).strftime("%m-%d %H:%M").to_string())
         .unwrap_or_default()
@@ -370,6 +374,8 @@ pub fn spoken(quote: &Quote, label: &str, stale: bool) -> String {
     let Some(price) = quote.get("price").filter(|p| p.is_number()) else { return format!("{name}暂无报价。") };
     let unit: Vec<String> = ["currency", "unit"].iter().map(|n| field(quote, n)).filter(|s| !s.is_empty()).collect();
     let mut out = format!("{name}{}报价 {price} {}", if stale { "上次" } else { "最新" }, unit.join(" "));
+    // Points of an index have no unit.
+    out.truncate(out.trim_end().len());
     match quote.get("change_percent").and_then(Value::as_f64) {
         Some(0.0) => out.push_str("，涨跌持平"),
         Some(change) => {

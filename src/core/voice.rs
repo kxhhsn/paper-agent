@@ -1,5 +1,6 @@
 //! A spoken conversation, from the first sound to the end of the answer.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,19 +10,27 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
-use super::agent::{Answer, Request};
+use super::agent::{Answer, FAILURES, Request};
+use super::pages::SHARED;
 use super::{Core, Overlay, State};
 use crate::ai::speech::Speaking;
 use crate::ai::stream::{join, sentences};
 use crate::ai::{Choice, Loudness, Recording, raise, wav};
 use crate::config::{Config, Role};
-use crate::intents::transcript_key;
+use crate::intents::{accepted_song, asks_for_words, continues_words, transcript_key, whole_question};
 use crate::memory::{self, Context};
 use crate::queries::Query;
 use crate::remote::atvv::Event;
 use crate::util::{Fail, Res, chars, input, service};
 
 const LISTENING: &str = "正在听…";
+/// A remark counts as an answer to the last one for this long.
+const STILL_TALKING: Duration = Duration::from_secs(180);
+/// Exchanges that help to understand the next question, and for how long.
+const RECENT: usize = 4;
+const RECENT_FOR: Duration = Duration::from_secs(600);
+/// For a question that nobody waited to have answered.
+const CUT_SHORT: &str = "（还没有回答就被打断）";
 /// Characters of an answer that fit on the panel.
 const PAGE: usize = 100;
 
@@ -46,10 +55,33 @@ pub struct Voice {
     config: Option<Arc<Config>>,
     caption: Option<AbortHandle>,
     answer: Option<AbortHandle>,
-    /// The remote that is recording; others have to wait.
+    /// The remote or screen that records, or did so for the last question.
     remote: String,
-    /// The last question and its answer.
-    last: Option<(String, String)>,
+    /// The view that shows the conversation.
+    view: String,
+    /// The question that is being answered.
+    open: Option<Open>,
+    /// The latest questions and their answers, also those that were cut short.
+    recent: VecDeque<Exchange>,
+}
+
+/// A question and its answer.
+#[derive(Clone)]
+struct Exchange {
+    /// In the words of the user.
+    said: String,
+    /// What that means: “那明天呢” asks for the weather of tomorrow.
+    question: String,
+    answer: String,
+    /// The program did or found something. Otherwise a model only talked.
+    done: bool,
+    at: Instant,
+}
+
+struct Open {
+    exchange: Exchange,
+    /// Whether it will be remembered, for the memory of this time.
+    memory: Option<u64>,
 }
 
 /// An answer that needs no understanding.
@@ -59,6 +91,38 @@ enum Ready {
 }
 
 impl Voice {
+    /// The remote or the screen the last question was asked with; empty if it
+    /// was typed.
+    pub(super) fn remote(&self) -> &str {
+        &self.remote
+    }
+
+    pub(super) fn view(&self) -> &str {
+        &self.view
+    }
+
+    /// The question is answered, or somebody did not wait for that.
+    fn close(&mut self, cut_short: bool) -> Option<Open> {
+        let mut open = self.open.take()?;
+        let exchange = &mut open.exchange;
+        if cut_short && exchange.answer.is_empty() {
+            (exchange.answer, exchange.done) = (CUT_SHORT.into(), true);
+        } else if cut_short {
+            exchange.answer = format!("{}…", exchange.answer.trim_end_matches(['，', '、', '；', ',', ';', ' ']));
+        }
+        exchange.at = Instant::now();
+        if self.recent.len() >= RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(exchange.clone());
+        Some(open)
+    }
+
+    /// Whether somebody talks into this device right now.
+    pub(super) fn hears(&self, remote: &str) -> bool {
+        self.listening && self.remote == remote
+    }
+
     fn stop_caption(&mut self) {
         if let Some(task) = self.caption.take() {
             task.abort();
@@ -71,23 +135,18 @@ impl State {
     fn close_overlay(&mut self) {
         self.overlay = None;
         // Somebody is still there.
-        let now = Instant::now();
-        self.views.values_mut().filter(|v| !v.is_fixed()).for_each(|v| v.used = now);
+        let view = self.voice.view.clone();
+        self.view(&view).used = Instant::now();
     }
 }
 
 impl Core {
     pub(super) fn on_voice(&self, address: &str, event: Event) {
-        {
-            let mut s = self.state.lock();
-            if event == Event::Started {
-                s.voice.remote = address.to_string();
-            } else if s.voice.remote != address {
-                return;
-            }
+        if event != Event::Started && self.state.lock().voice.remote != address {
+            return;
         }
         match event {
-            Event::Started => self.listen(),
+            Event::Started => self.listen(address),
             Event::Partial(pcm) => self.caption(pcm),
             Event::Complete(pcm) => self.answer_recording(pcm),
             Event::Aborted => self.stop_listening(),
@@ -114,11 +173,20 @@ impl Core {
         }
     }
 
-    /// The voice key went down. It also interrupts a running answer.
-    fn listen(&self) {
+    /// The voice key went down on a remote or a screen, or somebody typed
+    /// something. It also interrupts a running answer.
+    fn listen(&self, from: &str) {
         {
             let s = &mut *self.state.lock();
+            let view = match s.config.screen(from) {
+                Some(_) if s.views.contains_key(from) => from.to_string(),
+                Some(_) => SHARED.to_string(),
+                None => s.led(),
+            };
             let v = &mut s.voice;
+            // Whoever interrupts an answer often corrects it.
+            self.keep_later(v.close(true));
+            (v.remote, v.view) = (from.to_string(), view);
             v.generation += 1;
             v.listening = true;
             v.answering = false;
@@ -209,15 +277,39 @@ impl Core {
         self.begin(Question::Endpoint(Box::new(query)))
     }
 
+    /// The last question and its answer, if somebody may still refer to them.
+    pub(super) fn last_answer(&self) -> Option<(String, String)> {
+        let s = self.state.lock();
+        let last = s.voice.recent.back().filter(|last| last.at.elapsed() < STILL_TALKING)?;
+        Some((last.question.clone(), last.answer.clone()))
+    }
+
+    /// What was said a moment ago, and answered.
+    pub(super) fn recent_talk(&self) -> Vec<(String, String)> {
+        let s = self.state.lock();
+        let recent = s.voice.recent.iter().filter(|exchange| exchange.at.elapsed() < RECENT_FOR);
+        recent.map(|exchange| (exchange.said.clone(), exchange.answer.clone())).collect()
+    }
+
+    /// Whether “再来一首” means another poem.
+    pub(super) fn continues_words(&self, text: &str) -> bool {
+        self.last_answer().is_some_and(|(question, _)| continues_words(text, &question))
+    }
+
+    /// The song the last answer has offered, if these words accept it.
+    pub(super) fn offered_song(&self, text: &str) -> Option<String> {
+        accepted_song(&self.last_answer()?.1, text)
+    }
+
     pub(super) fn repeat_answer(&self) -> Res<()> {
-        if self.state.lock().voice.last.is_none() { Ok(()) } else { self.begin(Question::Again) }
+        if self.state.lock().voice.recent.is_empty() { Ok(()) } else { self.begin(Question::Again) }
     }
 
     fn begin(&self, question: Question) -> Res<()> {
         if self.state.lock().voice.listening {
             return input("正在听语音，请稍后再试。");
         }
-        self.listen();
+        self.listen("");
         self.state.lock().voice.listening = false;
         self.start_answer(question);
         Ok(())
@@ -235,6 +327,7 @@ impl Core {
             if let Some(task) = s.voice.answer.take() {
                 task.abort();
             }
+            self.keep_later(s.voice.close(true));
             s.close_overlay();
         }
         self.player.interact(false);
@@ -252,7 +345,7 @@ impl Core {
         s.voice.generation += 1;
         let generation = s.voice.generation;
         let task = tokio::spawn(async move {
-            me.converse(config, question, generation).await;
+            me.converse(config, question).await;
             let idle = {
                 let s = &mut *me.state.lock();
                 if s.voice.generation != generation {
@@ -272,10 +365,18 @@ impl Core {
         s.voice.answer = Some(task.abort_handle());
     }
 
-    async fn converse(&self, config: Arc<Config>, question: Question, generation: u64) {
+    async fn converse(&self, config: Arc<Config>, question: Question) {
         let started = Instant::now();
-        if let Err(e) = self.try_converse(config, question, generation, started).await {
+        if let Err(e) = self.try_converse(config, question, started).await {
             warn!("语音处理失败：{e}");
+            let open = {
+                let v = &mut self.state.lock().voice;
+                if let Some(open) = &mut v.open {
+                    (open.exchange.answer, open.exchange.done) = (e.to_string(), true);
+                }
+                v.close(false)
+            };
+            self.keep(open).await;
             self.overlay("暂时无法处理", "", e.to_string());
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
@@ -300,9 +401,7 @@ impl Core {
         }
     }
 
-    async fn try_converse(
-        &self, config: Arc<Config>, question: Question, generation: u64, started: Instant,
-    ) -> Res<()> {
+    async fn try_converse(&self, config: Arc<Config>, question: Question, started: Instant) -> Res<()> {
         let epoch = self.memory_epoch();
         let (memory, context) = self.recall(&config);
         let mut tools = self.model_tools(&config);
@@ -316,9 +415,9 @@ impl Core {
                 (name, None, None)
             }
             Question::Again => {
-                let Some((text, reply)) = self.state.lock().voice.last.clone() else { return Ok(()) };
-                ready = Some(Ready::Say(reply));
-                (text, None, None)
+                let Some(last) = self.state.lock().voice.recent.back().cloned() else { return Ok(()) };
+                ready = Some(Ready::Say(last.answer));
+                (last.said, None, None)
             }
             Question::Sound(recording) => {
                 let heard = self.understand(&config, &recording, &context, &tools).await?;
@@ -327,25 +426,43 @@ impl Core {
             }
         };
         self.overlay("正在思考", text.clone(), "正在处理…");
-        let request = Request { config: config.clone(), text: text.clone(), context, epoch };
         let spontaneous = ready.is_none();
+        // “那明天呢” after a question about the weather.
+        let last = self.last_answer().filter(|_| spontaneous).map(|(question, _)| question);
+        let whole = last.as_ref().and_then(|question| whole_question(question, &text));
+        let asked = whole.unwrap_or_else(|| text.clone());
+        let request = Request { config: config.clone(), text: asked.clone(), context, epoch };
+        if !matches!(ready, Some(Ready::Say(_))) {
+            let exchange = Exchange {
+                said: text.clone(),
+                question: asked,
+                answer: String::new(),
+                done: false,
+                at: Instant::now(),
+            };
+            let memory = (memory && spontaneous).then_some(epoch);
+            self.state.lock().voice.open = Some(Open { exchange, memory });
+        }
         let (voice, spoken) = mpsc::channel(32);
         // Speaking starts with the first sentence while the rest of the answer
         // is still being written.
         let answer = async {
             let answer = match ready {
-                Some(Ready::Say(reply)) => Ok(Answer::Say(reply)),
-                Some(Ready::Ask(query)) => Ok(Answer::Say(self.answer_endpoint(&request, &query).await)),
+                Some(Ready::Say(reply)) => Ok(Answer::words(reply)),
+                Some(Ready::Ask(query)) => Ok(Answer::report(self.answer_endpoint(&request, &query).await)),
                 None => self.respond(&request, tools, choice, heard, voice.clone()).await,
             };
             let result = match answer {
-                Ok(Answer::Said(whole)) => Ok(whole),
-                Ok(Answer::Say(reply)) => {
+                Ok(answer) if answer.said => Ok(answer),
+                Ok(Answer { text: reply, done, .. }) => {
                     let reply = self.usable(&text, reply);
+                    if let Some(open) = &mut self.state.lock().voice.open {
+                        open.exchange.done = done;
+                    }
                     for sentence in sentences(&reply) {
                         let _ = voice.send(sentence).await;
                     }
-                    Ok(reply)
+                    Ok(Answer { text: reply, said: true, done })
                 }
                 Err(e) => Err(e),
             };
@@ -353,19 +470,22 @@ impl Core {
             result
         };
         let (reply, delivered) = tokio::join!(answer, self.deliver(&config, &text, spoken, started));
-        let reply = reply?;
-        self.state.lock().voice.last = Some((text.clone(), reply.clone()));
-        if memory && spontaneous {
-            let _turn = self.memory_turn.lock().await;
-            let current = self.state.lock().voice.generation == generation;
-            if current
-                && self.memory_epoch() == epoch
-                && self.config().memory_enabled
-                && self.memory.append(&text, &reply).is_err()
-            {
-                warn!("无法保存本轮对话记忆。");
+        let Answer { text: reply, done, .. } = reply?;
+        let open = {
+            let v = &mut self.state.lock().voice;
+            if let Some(Open { exchange, .. }) = &mut v.open {
+                // After “再来一首” they still talk about poems.
+                if let Some(poem) = last.filter(|poem| !done && chars(&text) <= 8 && asks_for_words(poem)) {
+                    exchange.question = poem;
+                }
+                // Nothing can be learned from having no answer, so that is not
+                // told as words of the model either.
+                exchange.done = done || FAILURES.contains(&reply.as_str());
+                exchange.answer = reply.clone();
             }
-        }
+            v.close(false)
+        };
+        self.keep(open).await;
         if let Err(e) = delivered {
             // The answer is worth reading even if it cannot be heard.
             warn!("语音播报失败：{e}");
@@ -373,6 +493,24 @@ impl Core {
             tokio::time::sleep(Duration::from_millis(2500 + 110 * chars(&reply).min(PAGE) as u64)).await;
         }
         Ok(())
+    }
+
+    /// Remember an exchange, unless the memory was cleared meanwhile.
+    async fn keep(&self, open: Option<Open>) {
+        let Some(Open { exchange, memory: Some(epoch) }) = open else { return };
+        let _turn = self.memory_turn.lock().await;
+        if self.memory_epoch() == epoch
+            && self.config().memory_enabled
+            && self.memory.append(&exchange.said, &exchange.answer, exchange.done).is_err()
+        {
+            warn!("无法保存本轮对话记忆。");
+        }
+    }
+
+    fn keep_later(&self, open: Option<Open>) {
+        if let Some(me) = self.me.upgrade().filter(|_| open.is_some()) {
+            tokio::spawn(async move { me.keep(open).await });
+        }
     }
 
     /// Turn a recording into words, and with some models already an answer.
@@ -385,13 +523,7 @@ impl Core {
             let s = self.state.lock();
             s.overlay.as_ref().map(|o| o.user.clone()).filter(|u| !u.is_empty() && u != LISTENING)
         };
-        let status = if direct {
-            "正在听懂并回答…"
-        } else if source == "muse" {
-            "Muse 正在转写…"
-        } else {
-            "正在识别…"
-        };
+        let status = if direct { "正在听懂并回答…" } else { "正在识别…" };
         self.overlay(if direct { "正在思考" } else { "正在识别" }, shown.unwrap_or_else(|| status.into()), "");
         if direct {
             return self.hear(config, recording, context, tools).await;
@@ -402,7 +534,7 @@ impl Core {
     /// Never answer with nothing or with the question itself.
     fn usable(&self, text: &str, reply: String) -> String {
         if transcript_key(&reply).is_empty() || transcript_key(&reply) == transcript_key(text) {
-            return "抱歉，我听到了，但暂时无法回答，请换个说法再试一次。".into();
+            return FAILURES[0].into();
         }
         reply
     }
@@ -412,7 +544,8 @@ impl Core {
     async fn hear(
         &self, config: &Config, recording: &Recording, context: &Context, tools: &[Value],
     ) -> Res<(String, Option<String>, Option<Choice>)> {
-        let heard = match self.ai.hear(config, recording, context, tools).await {
+        let heard = match self.ai.hear(config, recording, context, &self.situation(config, context, None), tools).await
+        {
             Ok(heard) => heard,
             Err(e) => {
                 info!("直答转写无效，改用独立识别当前录音：{e}");
@@ -434,8 +567,7 @@ impl Core {
     async fn deliver(
         &self, config: &Config, user: &str, mut spoken: mpsc::Receiver<String>, started: Instant,
     ) -> Res<()> {
-        let speaker = self.app().speaker;
-        let speaking = Speaking::new(&self.ai, &self.audio, config, &speaker);
+        let speaking = Speaking::new(&self.ai, &self.audio, config, self.answer_place());
         // Each sentence with the second at which it is heard.
         let script: Mutex<Vec<(f64, String)>> = Mutex::default();
         let speak = async {
@@ -443,6 +575,9 @@ impl Core {
             while let Some(sentence) = spoken.recv().await {
                 let first = script.lock().is_empty();
                 script.lock().push((speaking.queued_seconds(), sentence.clone()));
+                if let Some(open) = &mut self.state.lock().voice.open {
+                    join(&mut open.exchange.answer, &sentence);
+                }
                 let (_, heard) = speaking.progress().await;
                 let shown = page(&script.lock(), heard);
                 if first {

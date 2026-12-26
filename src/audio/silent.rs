@@ -7,10 +7,30 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, watch};
 use tokio::task::AbortHandle;
 
-use super::{Feed, Spec};
+use super::{Feed, Spec, Volume, VolumeKey, step};
 use crate::util::{Res, service};
 
 const STEP: Duration = Duration::from_millis(10);
+
+/// Stands in for the sound server.
+pub struct Silence {
+    /// How many times faster than real it plays.
+    pub speed: f64,
+    /// How loud it would be, and whether it is muted.
+    volume: Mutex<(f64, bool)>,
+}
+
+impl Silence {
+    pub fn new(speed: f64) -> Self {
+        Self { speed, volume: Mutex::new((0.5, false)) }
+    }
+
+    pub fn volume(&self, key: VolumeKey) -> Volume {
+        let mut volume = self.volume.lock();
+        *volume = step(volume.0, volume.1, key);
+        Volume { percent: (volume.0 * 100.0).round() as u32, muted: volume.1 }
+    }
+}
 
 struct State {
     heard: Mutex<f64>,

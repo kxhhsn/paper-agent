@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use log::warn;
 use serde_json::{Value, json};
 
-use super::pages::{Page, SHARED};
-use super::shelves::{self, Shelf, Songs};
+use super::pages::Page;
+use super::shelves::{self, NO_DESKTOP, Shelf, Songs};
 use super::tools::Outcome;
 use super::{COVER_DELAY, Core};
 use crate::covers;
@@ -17,7 +17,6 @@ use crate::music::library::{self, LocalTrack, music_name};
 use crate::music::online::{OnlineTrack, Provider, RESULT_LIMIT};
 use crate::music::player::{Snapshot, cover_path};
 use crate::music::radio;
-use crate::music::web::Account;
 use crate::render::scene;
 use crate::util::{Fail, Res, chars, input, platform};
 
@@ -47,7 +46,7 @@ impl Found {
         (title.to_string(), parts.join(" · "))
     }
 
-    fn names(&self) -> (&str, &str) {
+    pub(super) fn names(&self) -> (&str, &str) {
         match self {
             Self::Local(t) => (&t.title, &t.artist),
             Self::Online(t) => (&t.title, &t.artist),
@@ -56,12 +55,12 @@ impl Found {
 
     pub fn public(&self) -> Value {
         let (title, artist) = self.names();
-        let (source, label, album, seconds) = match self {
-            Self::Local(t) => ("local", "本地", t.album.as_str(), t.seconds),
-            Self::Online(t) => (t.provider.key(), t.provider.label(), t.album.as_str(), t.length),
+        let (source, label, album, seconds, members) = match self {
+            Self::Local(t) => ("local", "本地", t.album.as_str(), t.seconds, false),
+            Self::Online(t) => (t.provider.key(), t.provider.label(), t.album.as_str(), t.length, t.members),
         };
         json!({"id": self.id(), "title": title, "artist": artist, "source": source, "source_label": label,
-               "album": album, "seconds": seconds})
+               "album": album, "seconds": seconds, "members": members})
     }
 }
 
@@ -112,12 +111,14 @@ impl Drop for Abandon {
 impl Core {
     /// Sources to search: the one the user switched to, then the others in the
     /// order of the settings.
-    fn sources(&self, source: &str) -> Res<Vec<String>> {
+    pub(super) fn sources(&self, source: &str) -> Res<Vec<String>> {
         let s = self.state.lock();
-        let enabled = s.config.music_sources.iter().map(String::as_str);
+        let usable = |name: &&str| !(s.app.server && Shelf::of(name).is_some_and(Shelf::is_web));
+        let enabled = s.config.music_sources.iter().map(String::as_str).filter(usable);
         let sources: Vec<&str> = match source {
             "auto" => s.source.into_iter().chain(enabled.filter(|name| Some(*name) != s.source)).collect(),
             "online" => enabled.filter(|name| *name != "local").collect(),
+            _ if Shelf::of(source).is_some() && !usable(&source) => return platform(NO_DESKTOP),
             _ if Shelf::of(source).is_some() => vec![source],
             _ => return input("没有这个音源。"),
         };
@@ -134,7 +135,8 @@ impl Core {
         let Some(me) = self.me.upgrade() else { return platform("搜索已取消。") };
         self.cancel_search();
         let query = query.to_string();
-        let task = tokio::spawn(async move { me.search_sources(&query, &sources, play).await });
+        let view = self.state.lock().here();
+        let task = tokio::spawn(async move { me.search_sources(&query, &sources, play, &view).await });
         let id = {
             let mut s = self.state.lock();
             s.search_message = "正在搜索歌曲…".into();
@@ -161,14 +163,15 @@ impl Core {
         }
     }
 
-    async fn search_sources(&self, query: &str, sources: &[String], play: bool) -> Res<Outcome> {
+    async fn search_sources(&self, query: &str, sources: &[String], play: bool, view: &str) -> Res<Outcome> {
         let mut errors: Vec<String> = Vec::new();
         let mut needs_login = None;
         for source in sources {
-            match self.search_source(query, source, play).await {
+            match self.search_source(query, source, play, view).await {
                 Ok(Some(message)) => {
                     // The user's own music has all of the song, if it is there.
-                    let whole = if play && sources.len() > 1 { self.whole_song(query, sources).await } else { None };
+                    let several = play && sources.len() > 1;
+                    let whole = if several { self.whole_song(query, sources, view).await } else { None };
                     return Ok(Outcome::Done(whole.unwrap_or(message)));
                 }
                 Ok(None) => {}
@@ -205,7 +208,7 @@ impl Core {
 
     /// Play a song from the library or the own server instead of the piece of
     /// it that a service has just begun.
-    async fn whole_song(&self, query: &str, sources: &[String]) -> Option<String> {
+    async fn whole_song(&self, query: &str, sources: &[String], view: &str) -> Option<String> {
         if !self.player.snapshot().trial {
             return None;
         }
@@ -217,9 +220,9 @@ impl Core {
             };
             let wanted = music_name(query);
             if let Some(track) = tracks.into_iter().find(|t| score(&wanted, t) >= 2)
-                && let Ok(reply) = self.play_found(&[track], 0).await
+                && let Ok(reply) = self.play_found(&[track], 0, view).await
             {
-                self.started(Shelf::of(source)?);
+                self.started(Shelf::of(source)?, view);
                 return Some(reply);
             }
         }
@@ -244,7 +247,7 @@ impl Core {
     }
 
     /// Search one source. `None` means it has nothing.
-    async fn search_source(&self, query: &str, source: &str, play: bool) -> Res<Option<String>> {
+    pub(super) async fn search_source(&self, query: &str, source: &str, play: bool, view: &str) -> Res<Option<String>> {
         let tracks: Vec<Found> = match Provider::parse(source) {
             Some(provider) => self.search_provider(provider, query).await?,
             None => self.player.find_local(query).await.into_iter().map(Found::Local).collect(),
@@ -255,7 +258,7 @@ impl Core {
         let (mut ranked, equal) = rank(query, tracks);
         ranked.truncate(RESULT_LIMIT);
         if play {
-            let mut reply = self.play_found(&ranked, 0).await?;
+            let mut reply = self.play_found(&ranked, 0, view).await?;
             // Somebody who names an artist wants to hear all of it.
             let several = source == "local" && equal > 1;
             if several {
@@ -268,27 +271,28 @@ impl Core {
             s.search_message = reply.clone();
             return Ok(Some(reply));
         }
-        self.show_results(ranked, true);
+        self.show_results(ranked, Some(view));
         let count = self.state.lock().found.len();
         Ok(Some(format!("找到 {count} 首，请选择歌曲。")))
     }
 
-    /// Put songs into the list; with `open` the screens show them.
-    fn show_results(&self, tracks: Vec<Found>, open: bool) {
+    /// Put songs into the list, and open that on a view.
+    fn show_results(&self, tracks: Vec<Found>, view: Option<&str>) {
         {
             let mut s = self.state.lock();
             s.search_message = format!("共 {} 首", tracks.len());
             s.found = Arc::new(tracks);
             s.shelf = Some(Shelf::Found);
             s.list_message.clear();
-            let v = s.view(SHARED);
-            (v.song, v.song_cover, v.song_cover_due) = (0, 0, None);
-            if open {
+            for v in s.views.values_mut() {
+                v.song = 0;
+            }
+            if let Some(view) = view {
+                let v = s.view(view);
                 v.open(Page::MusicList);
                 v.used = Instant::now();
             }
         }
-        self.fetch_list_cover();
         self.touch();
     }
 
@@ -309,93 +313,38 @@ impl Core {
         if tracks.is_empty() {
             return platform("这个歌单是空的。");
         }
-        self.show_results(tracks.into_iter().map(Found::Online).collect(), false);
+        self.show_results(tracks.into_iter().map(Found::Online).collect(), None);
         Ok(json!({"message": "已列出歌单里的歌曲。"}))
     }
 
     /// “播放音乐” names no song: go on with what is there, or pick something.
-    pub(super) async fn play_anything(&self, source: &str) -> Res<String> {
+    pub(super) async fn play_anything(&self, source: &str, view: &str) -> Res<String> {
         // Somebody who has just switched to a source wants to hear that.
         if source == "auto" && !self.state.lock().switched {
             if !self.player.is_idle() {
                 return self.player.command(MusicAction::Resume, "").await;
             }
             if let Some(Ok(reply)) = self.player.play_again().await {
-                self.state.lock().view(SHARED).open(Page::Music);
+                self.state.lock().view(view).song_started();
                 return Ok(reply);
             }
         }
-        self.surprise(source).await
-    }
-
-    /// Play something from the first source that has anything.
-    pub(super) async fn surprise(&self, source: &str) -> Res<String> {
-        let mut problem = None;
-        let chosen = self.state.lock().source;
-        for name in self.sources(source)? {
-            let Some(provider) = Provider::parse(&name) else {
-                self.player.rescan(Duration::from_secs(60)).await;
-                match self.player.play_random().await {
-                    Some(Ok(reply)) => {
-                        self.started(Shelf::Local);
-                        return Ok(reply);
-                    }
-                    Some(Err(e)) => problem = Some(e),
-                    None => {}
-                }
-                continue;
-            };
-            // Without an account these mostly answer that one is needed.
-            let known = !provider.is_web() || self.player.web.account(provider) == Account::SignedIn;
-            if source == "auto" && chosen != Some(provider.key()) && !known {
-                continue;
-            }
-            let list = match self.offered(provider).await {
-                Ok(list) => list,
-                Err(e) => {
-                    problem = Some(e);
-                    continue;
-                }
-            };
-            // The user's own station is the first of the list.
-            let radio = provider == Provider::Radio;
-            let first = if radio || list.is_empty() { 0 } else { rand::random_range(0..list.len()) };
-            // Many hits are only for members, so the next ones get a chance.
-            for index in (0..list.len().min(3)).map(|i| (first + i) % list.len()) {
-                match self.play_found(&list, index).await {
-                    Ok(reply) => {
-                        self.started(Shelf::Online(provider));
-                        return Ok(reply);
-                    }
-                    Err(e) => {
-                        let login = e.to_string().contains("需要登录");
-                        problem = Some(e);
-                        if login {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        match problem {
-            Some(e) => Err(e),
-            None => Ok("还没有可以播放的音乐。请在控制页的“音乐”中选择文件夹，或添加其他音源。".into()),
-        }
+        self.surprise(source, view).await
     }
 
     /// A song of this shelf plays now. Show it, and open the list there.
-    fn started(&self, shelf: Shelf) {
+    pub(super) fn started(&self, shelf: Shelf, view: &str) {
         {
             let mut s = self.state.lock();
             (s.shelf, s.switched) = (Some(shelf), false);
             s.list_message.clear();
-            s.view(SHARED).open(Page::Music);
+            s.view(view).song_started();
         }
         self.settle_cover(true);
         self.touch();
     }
 
-    async fn play_found(&self, list: &[Found], index: usize) -> Res<String> {
+    pub(super) async fn play_found(&self, list: &[Found], index: usize, view: &str) -> Res<String> {
         let reply = match &list[index] {
             Found::Online(track) => {
                 // The queue continues with the other results of this source.
@@ -425,7 +374,7 @@ impl Core {
         {
             let mut s = self.state.lock();
             s.switched = false;
-            s.view(SHARED).open(Page::Music);
+            s.view(view).song_started();
         }
         self.settle_cover(true);
         self.touch();
@@ -437,23 +386,26 @@ impl Core {
         let url = crate::urls::stream(url)?;
         let list: Vec<Found> = shelves::saved_stations(&self.config()).into_iter().map(Found::Online).collect();
         let wanted = Found::Online(OnlineTrack::new(Provider::Radio, name, "", &url));
+        let view = self.state.lock().here();
         let reply = match list.iter().position(|f| f.id() == wanted.id()) {
-            Some(index) => self.play_found(&list, index).await?,
-            None => self.play_found(&[wanted], 0).await?,
+            Some(index) => self.play_found(&list, index, &view).await?,
+            None => self.play_found(&[wanted], 0, &view).await?,
         };
-        self.started(Shelf::Online(Provider::Radio));
+        self.started(Shelf::Online(Provider::Radio), &view);
         Ok(reply)
     }
 
     /// Play a song of any list, and go on with the others of the same list.
-    pub async fn select_track(&self, id: &str, from: Option<Shelf>) -> Res<String> {
+    /// Without a view the main screen shows it.
+    pub async fn select_track(&self, id: &str, from: Option<Shelf>, view: Option<&str>) -> Res<String> {
+        let view = view.map_or_else(|| self.state.lock().led(), String::from);
         let Some((shelf, songs, index)) = self.shelf_with(id, from) else {
             return input("歌曲已不在当前结果中，请重新搜索。");
         };
         if matches!(songs, Songs::Library(_)) {
             let reply = self.player.play_file(id).await?;
             self.keep_pending("", "auto").await;
-            self.started(shelf);
+            self.started(shelf, &view);
             return Ok(reply);
         }
         let list = songs.all();
@@ -465,7 +417,7 @@ impl Core {
             drop(s);
             self.touch();
         }
-        let result = self.play_found(&list, index).await;
+        let result = self.play_found(&list, index, &view).await;
         {
             let mut s = self.state.lock();
             if shelf == Shelf::Found || online {
@@ -495,13 +447,13 @@ impl Core {
         json!({"total": tracks.len(), "from": from, "tracks": rows})
     }
 
-    pub(super) async fn toggle_music(&self) -> Res<()> {
+    pub(super) async fn toggle_music(&self, view: &str) -> Res<()> {
         let music = self.player.snapshot();
         if music.interaction_paused && !self.player.is_idle() {
             // During a conversation “pause” means: do not continue afterwards.
             self.player.command(MusicAction::Pause, "").await?;
         } else if self.player.is_idle() {
-            let result = self.play_anything("auto").await;
+            let result = self.play_anything("auto", view).await;
             self.state.lock().search_message = result.unwrap_or_else(|e| e.to_string());
         } else {
             let action = if music.paused { MusicAction::Resume } else { MusicAction::Pause };
@@ -529,8 +481,8 @@ impl Core {
             (shelf, s.songs(shelf, &library).get(index))
         };
         let Some(song) = song else { return Ok(()) };
-        match self.select_track(&song.id(), Some(shelf)).await {
-            Ok(_) => drop(self.state.lock().view(view).open(Page::Music)),
+        match self.select_track(&song.id(), Some(shelf), Some(view)).await {
+            Ok(_) => self.state.lock().view(view).song_started(),
             // The reason is shown beside the list.
             Err(e) => {
                 warn!("播放失败：{e}");
@@ -587,19 +539,6 @@ impl Core {
         }
     }
 
-    /// Load the picture of the selected online song.
-    pub(super) fn fetch_list_cover(&self) {
-        let library = self.player.library.tracks();
-        let song = {
-            let s = &mut *self.state.lock();
-            let song = s.view(SHARED).song_cover;
-            s.songs(s.shelf(&library), &library).get(song)
-        };
-        if let Some(Found::Online(track)) = song {
-            self.player.fetch_track_cover(&track);
-        }
-    }
-
     // ---------------------------------------------------- waiting request
 
     /// Remember a song for a retry after a login; an empty one forgets it.
@@ -636,19 +575,35 @@ impl Core {
     }
 }
 
+/// What plays, in the words a model gets to read.
+pub(super) fn music_state(m: &Snapshot) -> String {
+    if m.title.is_empty() {
+        return "没有播放".into();
+    }
+    let how = if m.paused { "已暂停" } else { "正在播放" };
+    let singer = if m.artist.is_empty() { String::new() } else { format!("{}的", m.artist) };
+    let place = if m.count > 1 { format!("，列表第 {} 首，共 {} 首", m.place, m.count) } else { String::new() };
+    format!("{how}{singer}《{}》，{}{place}", m.title, m.source_label.unwrap_or("本地"))
+}
+
 /// A song in one line.
 pub fn spoken_name(m: &Snapshot) -> String {
     if m.artist.is_empty() { m.title.clone() } else { format!("{} · {}", m.title, m.artist) }
 }
 
 /// The playback page while nothing plays: what its button would do.
-pub fn idle_scene(m: &Snapshot, shelf: Shelf, songs: usize) -> scene::Music {
+pub fn idle_scene(m: &Snapshot, shelf: Shelf, songs: usize, three_keys: bool) -> scene::Music {
     let hint = |text: &str| (text.to_string(), false);
+    let hints = if three_keys {
+        [hint("按确认键开始播放"), hint("或按住确认键说“放一首……”")]
+    } else {
+        [hint("按播放键开始"), hint("或者说“放一首……”")]
+    };
     scene::Music {
         status: "没有在播放".into(),
         title: "随便听听".into(),
         artist: if shelf == Shelf::Local { format!("本地 {songs} 首") } else { shelf.name().into() },
-        lines: vec![hint("按播放键开始"), hint("或者说“放一首……”")],
+        lines: hints.to_vec(),
         error: m.error.clone(),
         playing: false,
         cover: scene::Cover(None),

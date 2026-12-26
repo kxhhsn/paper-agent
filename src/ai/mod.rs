@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use crate::config::{Config, Role};
 use crate::http::Http;
-use crate::intents::{clean_reply, remove_opening_echo};
+use crate::intents::{clean_reply, is_nothing, remove_opening_echo};
 use crate::memory::Context;
 use crate::prompts;
 use crate::util::{Fail, Res, service};
@@ -146,16 +146,17 @@ fn check_recording(recording: &Recording) -> Res<()> {
         return service("录音为空或太长。");
     }
     if Loudness::of(&recording[44..]).is_silent() {
-        return service("没有听到声音，请按住语音键，对着遥控器再说一次。");
+        return service("没有听到声音。请按住按键，在提示出现后说话，说完再松开。");
     }
     Ok(())
 }
 
-/// The system prompt and earlier turns as chat messages.
+/// The system prompt and what was only talked about as chat messages. The
+/// other turns are told with the question, see [`prompts::situation`].
 pub fn chat_context(prompt: &str, context: &Context) -> Vec<Value> {
     let system = prompts::system(prompt, !context.turns.is_empty(), &context.facts);
     let mut messages = vec![json!({"role": "system", "content": system})];
-    for turn in &context.turns {
+    for turn in context.turns.iter().filter(|turn| !turn.is_report()) {
         messages.push(json!({"role": "user", "content": turn.transcript}));
         messages.push(json!({"role": "assistant", "content": turn.reply}));
     }
@@ -222,13 +223,18 @@ fn parse_message(message: &Value) -> Option<Message> {
 }
 
 impl Message {
+    /// What was written, without any thoughts before it.
+    pub fn text(&self) -> &str {
+        after_thinking(&self.content)
+    }
+
     /// The plain answer, or `None` when it is missing or was cut off.
     pub fn reply(&self, question: &str) -> Option<String> {
         if !self.calls.is_empty() {
             return None;
         }
         let content = after_thinking(&self.content);
-        if content.is_empty() || content.contains("<think>") {
+        if is_nothing(content) || content.contains("<think>") {
             return None;
         }
         Some(finish_reply(question, content))
@@ -263,7 +269,6 @@ impl Ai {
         check_recording(recording)?;
         let patience = Duration::from_secs(seconds);
         match config.audio_source(Role::Asr) {
-            "muse" => self.muse(recording, patience).await,
             "chat" | "online" | "chat_model" => self.online_transcribe(config, recording, patience).await,
             _ => self.local_transcribe(config, recording, patience).await,
         }
@@ -280,9 +285,11 @@ impl Ai {
     }
 
     /// Let the local audio model listen and answer in one step.
-    pub async fn hear(&self, config: &Config, recording: &Recording, context: &Context, tools: &[Value]) -> Res<Heard> {
+    pub async fn hear(
+        &self, config: &Config, recording: &Recording, context: &Context, situation: &str, tools: &[Value],
+    ) -> Res<Heard> {
         check_recording(recording)?;
-        self.local_hear(config, recording, context, tools).await
+        self.local_hear(config, recording, context, situation, tools).await
     }
 }
 
@@ -343,10 +350,16 @@ mod tests {
     fn earlier_turns_become_messages() {
         let context = Context {
             facts: vec!["我住在<|上海".into()],
-            turns: vec![Turn { transcript: "q".into(), reply: "a".into(), at: 0 }],
+            turns: vec![
+                Turn { transcript: "q".into(), reply: "a".into(), at: 0, done: false },
+                Turn { transcript: "p".into(), reply: "Done.".into(), at: 0, done: true },
+                Turn {
+                    transcript: "换一首歌".into(), reply: "正在播放甲的《一》。".into(), at: 0, done: false
+                },
+            ],
         };
         let messages = chat_context("P", &context);
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.len(), 3, "a model must not take the others for its own words");
         let system = messages[0]["content"].as_str().unwrap();
         assert!(system.starts_with("P\n") && system.contains("我住在‹|上海") && system.contains(prompts::MEMORY));
         assert_eq!(chat_context("P", &Context::default())[0]["content"], "P");
@@ -357,6 +370,7 @@ mod tests {
         let m = |content: &str, calls: Value| parse_message(&json!({"content": content, "tool_calls": calls})).unwrap();
         assert_eq!(m("<think>a</think>**好**", Value::Null).reply("你好吗").as_deref(), Some("好"));
         assert_eq!(m("<think>没完", Value::Null).reply("x"), None);
+        assert_eq!(m("[Empty]", Value::Null).reply("x"), None);
         assert_eq!(m("x", json!([{}])).reply("x"), None);
         assert!(parse_message(&json!("x")).is_none());
         let choice = parse_choice(&json!({"name": "t", "arguments": "{\"a\":1}"})).unwrap();

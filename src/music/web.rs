@@ -94,6 +94,8 @@ pub struct Web {
     speaker: Mutex<String>,
     sites: Turn<HashMap<Provider, Arc<Site>>>,
     accounts: Mutex<HashMap<Provider, Account>>,
+    /// Whether the user is a member, as far as a song has shown it.
+    members: Mutex<HashMap<Provider, bool>>,
     /// Program that shows the pages; tests put their own here.
     pub program: Mutex<Option<PathBuf>>,
     changed: Box<dyn Fn() + Send + Sync>,
@@ -252,6 +254,7 @@ impl Web {
             speaker: Mutex::new(speaker.to_string()),
             sites: Turn::default(),
             accounts: Mutex::default(),
+            members: Mutex::default(),
             program: Mutex::new(None),
             changed,
         }
@@ -388,9 +391,15 @@ impl Web {
         let site = self.site(provider).await?;
         site.playing.store(true, Ordering::Relaxed);
         let result = self.start(&site, track).await;
-        if result.is_err() {
-            site.playing.store(false, Ordering::Relaxed);
-            let _ = site.open(PLAYER_VIEW, "about:blank").await;
+        match &result {
+            Ok(status) => self.learn_membership(track, !status.trial),
+            Err(e) => {
+                if e.to_string().contains("会员") {
+                    self.learn_membership(track, false);
+                }
+                site.playing.store(false, Ordering::Relaxed);
+                let _ = site.open(PLAYER_VIEW, "about:blank").await;
+            }
         }
         result
     }
@@ -583,6 +592,25 @@ impl Web {
         known.unwrap_or_else(|| if self.mark(provider).exists() { Account::SignedIn } else { Account::Unknown })
     }
 
+    /// Whether a song can be heard as a whole, as far as it is known.
+    pub fn plays_whole(&self, track: &OnlineTrack) -> bool {
+        let known = || self.member_mark(track.provider).exists();
+        !track.members || *self.members.lock().entry(track.provider).or_insert_with(known)
+    }
+
+    /// A song for members was heard as a whole, or not.
+    fn learn_membership(&self, track: &OnlineTrack, whole: bool) {
+        if !track.members || self.members.lock().insert(track.provider, whole) == Some(whole) {
+            return;
+        }
+        let mark = self.member_mark(track.provider);
+        let _ = if whole { crate::util::write_private(&mark, b"") } else { std::fs::remove_file(mark) };
+    }
+
+    fn member_mark(&self, provider: Provider) -> PathBuf {
+        self.folder.join(provider.key()).join("member")
+    }
+
     fn mark(&self, provider: Provider) -> PathBuf {
         self.folder.join(provider.key()).join("signed-in")
     }
@@ -646,15 +674,45 @@ impl Web {
             site.close().await;
         }
         let folder = self.folder.join(provider.key());
-        if folder.exists()
-            && let Err(e) = std::fs::remove_dir_all(&folder)
-        {
-            debug!("{}: {e}", folder.display());
-            return Err(Fail::Io("登录信息没有完全删除，请稍后再试。".into()));
+        // Windows keeps the files of a page in use for a moment after it was closed.
+        for tries in 1.. {
+            match std::fs::remove_dir_all(&folder) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound && tries == 12 => {
+                    debug!("{}: {e}", folder.display());
+                    return Err(kept());
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                _ => break,
+            }
         }
+        #[cfg(target_os = "macos")]
+        self.forget(&folder).await?;
         self.set_account(provider, Account::SignedOut);
         Ok(())
     }
+
+    /// The system keeps the login elsewhere, see `desktop/sites_native.rs`,
+    /// and releases it a moment after the pages are closed.
+    #[cfg(target_os = "macos")]
+    async fn forget(&self, folder: &std::path::Path) -> Res<()> {
+        let program = self.program.lock().clone().or_else(crate::paths::program).ok_or_else(kept)?;
+        for _ in 0..5 {
+            let mut command = Command::new(&program);
+            command.args(["music-site", "forget", "--data-dir"]).arg(folder).stdin(Stdio::null()).kill_on_drop(true);
+            let done = timeout(Duration::from_secs(10), command.stdout(Stdio::null()).stderr(Stdio::null()).status());
+            if matches!(done.await, Ok(Ok(status)) if status.success()) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        Err(kept())
+    }
+}
+
+fn kept() -> Fail {
+    Fail::Io("登录信息没有完全删除，请稍后再试。".into())
 }
 
 /// The player of QQ decodes songs in a way of its own, which moves its clock
@@ -721,6 +779,7 @@ fn listed_tracks(provider: Provider, words: &str, rows: &Value) -> Vec<OnlineTra
         track.album = clip(text("album"), 160).to_string();
         track.artwork = picture(provider, text("artwork"));
         track.length = clock_seconds(text("length"));
+        track.members = row["members"] == true;
         if track.title.is_empty() {
             continue;
         }

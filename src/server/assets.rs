@@ -1,7 +1,7 @@
 //! Files of the control page, built into the program.
 
 use axum::extract::Path;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 struct Asset {
@@ -18,6 +18,7 @@ macro_rules! assets {
 
 static FILES: &[Asset] = assets! {
     "page.js" => "text/javascript; charset=utf-8",
+    "drag.js" => "text/javascript; charset=utf-8",
     "home.js" => "text/javascript; charset=utf-8",
     "sources.js" => "text/javascript; charset=utf-8",
     "board.js" => "text/javascript; charset=utf-8",
@@ -31,6 +32,7 @@ static FILES: &[Asset] = assets! {
     "screens.js" => "text/javascript; charset=utf-8",
     "settings.js" => "text/javascript; charset=utf-8",
     "start.js" => "text/javascript; charset=utf-8",
+    "login.js" => "text/javascript; charset=utf-8",
     "screen.js" => "text/javascript; charset=utf-8",
     "style.css" => "text/css; charset=utf-8",
 };
@@ -46,6 +48,8 @@ fn find(name: &str) -> Option<&'static Asset> {
 /// Shows nothing but the picture, for a tablet or an old phone.
 static SCREEN: &str = include_str!("../../web/screen.html");
 static INDEX: &str = include_str!("../../web/index.html");
+/// Asks other devices for the password.
+static LOGIN: &str = include_str!("../../web/login.html");
 /// Changes with the files, so a page never mixes two versions.
 pub const TAG: &str = concat!("\"", env!("CARGO_PKG_VERSION"), "-", env!("PAPER_AGENT_WEB"), "\"");
 
@@ -61,16 +65,25 @@ fn send(headers: &HeaderMap, kind: &'static str, body: &'static [u8]) -> Respons
     (common, [(header::CONTENT_TYPE, kind)], body).into_response()
 }
 
-pub async fn index(headers: HeaderMap) -> Response {
-    let mut response = send(&headers, "text/html; charset=utf-8", INDEX.as_bytes());
-    response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, POLICY.parse().expect("valid header"));
+fn page(mut response: Response) -> Response {
+    response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(POLICY));
     response
 }
 
+pub async fn index(headers: HeaderMap) -> Response {
+    page(send(&headers, "text/html; charset=utf-8", INDEX.as_bytes()))
+}
+
 pub async fn screen(headers: HeaderMap) -> Response {
-    let mut response = send(&headers, "text/html; charset=utf-8", SCREEN.as_bytes());
-    response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, POLICY.parse().expect("valid header"));
-    response
+    page(send(&headers, "text/html; charset=utf-8", SCREEN.as_bytes()))
+}
+
+/// Stands where the control page is, so it must not be kept in its place.
+pub fn login() -> Response {
+    page(
+        ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], LOGIN)
+            .into_response(),
+    )
 }
 
 pub async fn file(headers: HeaderMap, Path(name): Path<String>) -> Response {
@@ -86,7 +99,7 @@ mod tests {
 
     #[test]
     fn the_pages_only_use_files_that_exist() {
-        for part in INDEX.split("/static/").skip(1).chain(SCREEN.split("/static/").skip(1)) {
+        for part in [INDEX, SCREEN, LOGIN].iter().flat_map(|page| page.split("/static/").skip(1)) {
             let name = part.split('"').next().unwrap();
             assert!(find(name).is_some(), "{name}");
         }

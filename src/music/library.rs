@@ -152,6 +152,11 @@ pub fn track_names(stem: &str) -> (String, String) {
     (stem.to_string(), String::new())
 }
 
+pub(super) fn is_song(path: &Path) -> bool {
+    let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    EXTENSIONS.contains(&extension.as_str())
+}
+
 /// Music files below a folder with the time of their last change.
 fn scan(dir: &Path) -> Vec<(PathBuf, u64)> {
     let mut found = Vec::new();
@@ -167,8 +172,7 @@ fn scan(dir: &Path) -> Vec<(PathBuf, u64)> {
                 }
                 continue;
             }
-            let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if EXTENSIONS.contains(&extension.as_str())
+            if is_song(&path)
                 && let Ok(data) = fs::metadata(&path)
                 && data.is_file()
             {
@@ -382,6 +386,11 @@ fn spoken_title(tracks: &[LocalTrack], utterance: &str) -> Vec<LocalTrack> {
 pub fn bare(title: &str) -> &str {
     let name = title.split(['（', '(', '[', '【', '《']).next().unwrap_or("").trim();
     if name.is_empty() { title.trim() } else { name }
+}
+
+/// The same for every version of a song.
+pub fn plain_title(title: &str) -> String {
+    normalize(bare(title))
 }
 
 /// Tracks that sound like the request.

@@ -29,15 +29,64 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - name: Build the packages
+      - name: Install the version for servers, and remove it again
         run: |
-          cargo build --release
-          bash scripts/package_linux.sh target/release/paper-agent dist
-          sudo apt-get install -y ./dist/*.deb
-          paper-agent --version
+          sudo apt-get install -y --no-install-recommends musl-tools python3-fonttools
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --target x86_64-unknown-linux-musl
+          bash scripts/package_server.sh target/x86_64-unknown-linux-musl/release/paper-agent dist
+          mkdir unpacked && tar -xzf dist/paper-agent-server-*.tar.gz -C unpacked --strip-components=1
+          sudo sh unpacked/install.sh
+          curl -fs http://127.0.0.1:8765/api/login | grep '"new":true'
+          test "$(systemctl show -p User --value paper-agent)" = paper-agent
+          sudo sh unpacked/install.sh --user "$USER"
+          curl -fs --retry 5 --retry-connrefused http://127.0.0.1:8765/api/login
+          test "$(systemctl show -p User --value paper-agent)" = "$USER"
+          sudo paper-agent reset-password
+          sudo sh /usr/local/share/paper-agent/install.sh --purge
+          test ! -e /usr/local/bin/paper-agent && test ! -e /var/lib/paper-agent
 
-  # These two have less test coverage on real computers. A failure is visible
-  # but does not block a change.
+  # The oldest system whose C library the program should work with.
+  packages:
+    name: Packages
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm
+      - run: cargo build --release
+      - run: bash scripts/package_linux.sh target/release/paper-agent dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: dist/*
+
+  distributions:
+    name: ${{ matrix.system }}
+    needs: packages
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: "ubuntu:22.04", kind: deb }
+          - { system: "ubuntu:24.04", kind: deb }
+          - { system: "ubuntu:26.04", kind: deb }
+          - { system: "debian:12", kind: deb }
+          - { system: "debian:13", kind: deb }
+          - { system: "fedora:latest", kind: rpm }
+          - { system: "opensuse/leap:16.0", kind: rpm }
+          - { system: "opensuse/tumbleweed", kind: rpm }
+          - { system: "archlinux:latest", kind: tar.gz }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: dist
+      - run: docker run --rm -v "$PWD:/work" -w /work "${{ matrix.system }}" sh -c 'sh scripts/try_package.sh "$(ls "$PWD"/dist/*.${{ matrix.kind }})"'
+
   others:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -54,7 +103,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --no-fail-fast
-        continue-on-error: true
 
   firmware:
     name: Firmware
@@ -71,7 +119,6 @@ jobs:
       - run: python -m pip install platformio
       - run: pio run -d firmware
       - run: python scripts/merge_firmware.py papers3 dist/paper-agent-papers3-test.bin
-      - run: python scripts/merge_firmware.py m5paper dist/paper-agent-m5paper-test.bin
       - name: Run the tests that need no device
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends zlib1g-dev
@@ -79,7 +126,7 @@ jobs:
           # The decompressor is the one built into the display library.
           miniz="$(dirname "$(find firmware/.pio/libdeps -name lgfx_miniz.h | head -n 1)")"
           g++ -std=c++17 -O2 -x c++ -c -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES -I"$miniz" "$miniz/lgfx_miniz.c" -o build/miniz.o
-          for name in test_frame_link test_refresh_plan test_picture; do
+          for name in test_frame_link test_refresh_plan test_picture test_pages test_portal_page; do
             g++ -std=c++17 -O2 -Wall -Wextra -Werror -isystem "$miniz" -o "build/$name" "firmware/tests/$name.cpp" build/miniz.o -lz
-            "build/$name"
+            (cd firmware/tests && "../../build/$name")
           done

@@ -36,10 +36,16 @@ static void answers() {
     assert(answer.version() == 123456789 && answer.base() == 123456780 && answer.idle() == 42);
     assert(answer.length() == 11 && body == "hello world" && !strcmp(answer.agent(), "0123456789abcdef"));
   }
+  for (const char *turned : {"403 Forbidden\r\nx-screen: waiting", "410 Gone\r\nx-screen: refused", "403 Forbidden", "410 Gone"}) {
+    Answer answer;
+    feed(answer, "HTTP/1.1 " + std::string(turned) + "\r\nx-clock: 1798070400\r\ncontent-length: 3\r\n\r\nabc", 4);
+    assert(answer.broken() && answer.clock() == 1798070400);
+    assert(answer.waiting() == !!strstr(turned, "waiting") && answer.refused() == !!strstr(turned, "refused"));
+  }
   Answer same;
   feed(same, "HTTP/1.1 304 Not Modified\r\nx-frame-version: 7\r\nconnection: close\r\n\r\n", 5);
   assert(same.complete() && same.unchanged() && !same.staysOpen() && same.version() == 7);
-  assert(!*same.agent() && same.base() == -1 && same.idle() == -1);
+  assert(!*same.agent() && same.base() == -1 && same.idle() == -1 && same.clock() == 0);
   for (const char *bad : {"HTTP/1.1 200 OK\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 262145\r\n\r\n",
                           "HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\n\r\nabc", "SSH-2.0\r\n",
                           "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",

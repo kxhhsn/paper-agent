@@ -1,9 +1,9 @@
 [package]
 name = "paper-agent"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 rust-version = "1.92"
-description = "Desk dashboard and voice assistant for M5Stack e-paper displays"
+description = "Desk dashboard and voice assistant for e-paper displays"
 license = "GPL-3.0-only"
 readme = "README.md"
 default-run = "paper-agent"
@@ -17,7 +17,7 @@ espflash = { version = "4", default-features = false, features = ["serialport"] 
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated", "tzdb-bundle-platform"] }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated", "tzdb-bundle-always"] }
 log = "0.4"
 md5 = { package = "md-5", version = "0.11" }
 memmap2 = "0.9"
@@ -28,6 +28,8 @@ pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 rand = "0.10"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "multipart", "socks", "system-proxy"] }
+ring = "0.17"
+ropus = "0.12"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }

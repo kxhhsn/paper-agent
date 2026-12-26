@@ -19,14 +19,18 @@ use super::library::{self, Library, LocalTrack, Lyrics};
 use super::online::{self, Live, OnlineTrack, Provider, is_excerpt};
 use super::server::Server;
 use super::web::{Status, Web, is_named};
-use crate::audio::Audio;
 use crate::audio::decode::{End, Playback, Source};
+use crate::audio::{Audio, Place, QUIET, Relay};
 use crate::config::MusicServer;
 use crate::http::Http;
 use crate::intents::MusicAction;
 use crate::util::{Fail, Res, platform};
 
 const NOTHING: &str = "现在没有播放音乐。";
+const LOST: &str = "NOTE4 已断开，音乐已暂停。";
+/// Music that stopped because its device was lost goes on by itself if that
+/// comes back this soon.
+const BACK_SOON: Duration = Duration::from_secs(60);
 /// Several presses in a row become one jump.
 const JUMP_REST: Duration = Duration::from_millis(220);
 
@@ -72,6 +76,8 @@ struct State {
     stopped: Option<Target>,
     /// Second of the song somebody is on the way to.
     jump: Option<f64>,
+    /// When the device that played was lost.
+    lost: Option<Instant>,
 }
 
 pub struct Player {
@@ -84,7 +90,10 @@ pub struct Player {
     server_config: Mutex<MusicServer>,
     /// Folder for pictures of songs that are not on this computer.
     covers: PathBuf,
-    speaker: Mutex<String>,
+    /// Where the music is heard.
+    place: Mutex<Place>,
+    /// Takes the sound of a page to a NOTE4.
+    relay: Mutex<Option<Relay>>,
     state: Mutex<State>,
     control: Turn<()>,
     /// The tags of new files are being read.
@@ -147,7 +156,8 @@ impl Player {
             server,
             server_config: Mutex::new(config.clone()),
             covers,
-            speaker: Mutex::new(speaker.to_string()),
+            place: Mutex::new(Place::Speaker(speaker.to_string())),
+            relay: Mutex::default(),
             state: Mutex::default(),
             control: Turn::new(()),
             reading: AtomicBool::new(false),
@@ -156,10 +166,53 @@ impl Player {
         })
     }
 
-    /// Use another speaker from the next song on.
-    pub fn set_speaker(&self, speaker: &str) {
-        *self.speaker.lock() = speaker.to_string();
-        self.web.set_speaker(speaker);
+    /// Hear the music somewhere else. What plays now goes on there.
+    pub fn set_place(&self, place: Place) {
+        self.web.set_speaker(if let Place::Speaker(name) = &place { name } else { QUIET });
+        let moved = !std::mem::replace(&mut *self.place.lock(), place.clone()).is(&place);
+        if moved && !self.is_idle() {
+            self.spawn(|me| async move {
+                let _turn = me.control.lock().await;
+                me.move_over().await;
+            });
+        }
+    }
+
+    fn place(&self) -> Place {
+        self.place.lock().clone()
+    }
+
+    /// Let the music follow to the place that was set.
+    async fn move_over(&self) {
+        let place = self.place();
+        if !place.is_there() {
+            return self.suspend().await;
+        }
+        {
+            let mut s = self.state.lock();
+            // Whoever chose another device wants to hear it now.
+            let soon = |at: Instant| at.elapsed() < BACK_SOON || matches!(place, Place::Speaker(_));
+            if s.lost.take().is_some_and(soon) {
+                s.user_paused = false;
+                s.error.clear();
+            }
+        }
+        self.settle().await;
+    }
+
+    /// Rest, because nobody can hear anything now.
+    async fn suspend(&self) {
+        let Some(now) = self.current() else { return };
+        {
+            let mut s = self.state.lock();
+            if s.user_paused {
+                return;
+            }
+            (s.user_paused, s.lost) = (true, Some(Instant::now()));
+            s.error = LOST.into();
+        }
+        let _ = self.set_audible(&now, false).await;
+        (self.changed)();
     }
 
     pub fn set_server(&self, config: &MusicServer) {
@@ -255,8 +308,19 @@ impl Player {
         out
     }
 
-    /// Time until the shown lyric line changes by itself.
-    pub fn next_line_in(&self) -> Option<Duration> {
+    /// The lyrics as they will be shown some seconds later, if the times of
+    /// the lines are known.
+    pub fn lines_ahead(&self, seconds: f64) -> Option<Vec<(String, bool)>> {
+        let now = self.current()?;
+        let now = now.lock();
+        let (Item::Local(_, sound) | Item::Stream(_, sound)) = &now.item else { return None };
+        let at = library::current_line(&sound.lyrics, sound.playback.position() + seconds);
+        Some(library::visible_lines(&sound.lyrics, at))
+    }
+
+    /// Time until the lyric line changes that belongs to a moment so many
+    /// seconds ahead.
+    pub fn next_line_in(&self, ahead: f64) -> Option<Duration> {
         let s = self.state.lock();
         if s.user_paused || s.interacting {
             return None;
@@ -265,7 +329,7 @@ impl Player {
         drop(s);
         let now = now.lock();
         let (Item::Local(_, sound) | Item::Stream(_, sound)) = &now.item else { return None };
-        let position = sound.playback.position();
+        let position = sound.playback.position() + ahead;
         let next = sound.lyrics.partition_point(|(time, _)| *time <= position);
         let wait = sound.lyrics.get(next)?.0 - position;
         Some(Duration::from_secs_f64(wait.clamp(0.0, 3600.0)))
@@ -313,14 +377,42 @@ impl Player {
 
     async fn set_audible(&self, now: &Arc<Mutex<Now>>, audible: bool) -> Res<()> {
         if let Some(provider) = web_provider(now) {
+            if audible {
+                self.open_way().await?;
+            }
             let status = self.web.set_playing(provider, audible).await?;
             now.lock().item.heard(status);
+            if !audible {
+                self.relay.lock().take();
+            }
             return Ok(());
         }
-        match playback(now) {
-            Some(playback) => playback.pause(!audible).await,
-            None => Ok(()),
+        let Some(mut current) = playback(now) else { return Ok(()) };
+        if audible && !current.is_at(&self.place()) {
+            // A station has no place to go on from.
+            let from = if station(now).is_some() { 0.0 } else { current.position() };
+            self.reopen(now, from).await?;
+            current = playback(now).unwrap_or(current);
         }
+        current.pause(!audible).await
+    }
+
+    /// Let the sound of a page be heard where the music is.
+    async fn open_way(&self) -> Res<()> {
+        let place = self.place();
+        place.check()?;
+        let Place::Note(link, volume) = &place else {
+            let was_away = self.relay.lock().take().is_some();
+            if was_away && let Place::Speaker(name) = &place {
+                self.audio.route(name).await?;
+            }
+            return Ok(());
+        };
+        if !self.relay.lock().as_ref().is_some_and(|relay| relay.is_at(&place)) {
+            let relay = self.audio.relay(link, volume).await?;
+            *self.relay.lock() = Some(relay);
+        }
+        self.audio.route(QUIET).await
     }
 
     // ------------------------------------------------------------ control
@@ -334,7 +426,7 @@ impl Player {
                 let target = target(&now);
                 self.drop_current().await;
                 let mut s = self.state.lock();
-                (s.user_paused, s.stopped) = (false, Some(target));
+                (s.user_paused, s.stopped, s.lost) = (false, Some(target), None);
                 Ok("音乐已停止。".to_string())
             }
             MusicAction::Pause | MusicAction::Resume => {
@@ -352,7 +444,8 @@ impl Player {
                 let interacting = self.state.lock().interacting;
                 match self.set_audible(&now, !paused && !interacting).await {
                     Ok(()) => {
-                        self.state.lock().user_paused = paused;
+                        let mut s = self.state.lock();
+                        (s.user_paused, s.lost) = (paused, None);
                         Ok(if paused { "音乐已暂停。" } else { "继续播放音乐。" }.to_string())
                     }
                     Err(e) => Err(e),
@@ -419,21 +512,30 @@ impl Player {
         Ok(Some((target, place.duration)))
     }
 
-    /// Replace the sound of an item by the same one from another second on.
     async fn jump(&self, now: &Arc<Mutex<Now>>, to: f64) -> Res<()> {
         if let Some(provider) = web_provider(now) {
             let status = self.web.seek(provider, to).await?;
             now.lock().item.heard(status);
             return Ok(());
         }
-        let (playback, end) = match target(now) {
+        self.reopen(now, to).await?;
+        self.settle().await;
+        Ok(())
+    }
+
+    /// Replace the sound of an item by the same one from another second on, or
+    /// at another place. It is silent at first.
+    async fn reopen(&self, now: &Arc<Mutex<Now>>, to: f64) -> Res<()> {
+        self.place().check()?;
+        let (playback, end, live) = match target(now) {
             Target::Local(tracks, index) => {
                 let ready = self.prepare(Source::File(tracks[index].path.clone()), to).await;
-                ready.map_err(|_| Fail::Platform("不能跳到这首歌的这个位置，文件可能不完整。".into()))?
+                let ready = ready.map_err(|_| Fail::Platform("不能跳到这首歌的这个位置，文件可能不完整。".into()))?;
+                (ready.0, ready.1, None)
             }
             Target::Online(tracks, index) => {
-                let (playback, end, _) = self.open_stream(&tracks[index], to).await?;
-                (playback, end)
+                let (playback, end, live) = self.open_stream(&tracks[index], to).await?;
+                (playback, end, Some(live))
             }
         };
         let token = {
@@ -446,6 +548,8 @@ impl Player {
             now.token = token;
             match &mut now.item {
                 Item::Local(_, sound) | Item::Stream(_, sound) => {
+                    // Only a station tells what it plays.
+                    sound.live = live.filter(|_| sound.live.is_some());
                     Some(std::mem::replace(&mut sound.playback, playback))
                 }
                 Item::Web(..) => None,
@@ -454,20 +558,26 @@ impl Player {
         if let Some(old) = old {
             old.stop();
         }
-        self.settle().await;
         self.spawn(|me| me.attend(token, Some(end)));
         Ok(())
     }
 
     fn neighbour(&self, now: &Arc<Mutex<Now>>, step: isize) -> Option<Target> {
-        let now = now.lock();
-        let index = now.index.checked_add_signed(step)?;
-        match &now.item {
-            Item::Local(tracks, _) => (index < tracks.len()).then(|| Target::Local(tracks.clone(), index)),
-            Item::Stream(tracks, _) | Item::Web(tracks, ..) => {
-                (index < tracks.len()).then(|| Target::Online(tracks.clone(), index))
-            }
+        let target = target(now);
+        self.another(&target, step).or_else(|| target.after(step))
+    }
+
+    /// Another song in this direction that is more than a trial.
+    fn another(&self, target: &Target, step: isize) -> Option<Target> {
+        let whole = |target: &Target| match target {
+            Target::Online(tracks, i) => self.web.plays_whole(&tracks[*i]),
+            Target::Local(..) => true,
+        };
+        let mut next = target.beside(step)?;
+        while !whole(&next) || step > 0 && target.is_version_of(&next) {
+            next = next.following(step)?;
         }
+        Some(next)
     }
 
     /// Local songs that fit a request. The folder is only read again when
@@ -499,11 +609,33 @@ impl Player {
         Some(self.play(stopped).await)
     }
 
-    /// Play the library in a random order; `None` if it is empty.
+    /// Go on beside the song the user has stopped; `None` if there is none.
+    pub async fn play_beside(&self, step: isize) -> Option<Res<String>> {
+        let stopped = self.state.lock().stopped.clone()?;
+        Some(self.play(self.another(&stopped, step)?).await)
+    }
+
+    /// Whether anything comes after the present song in its list.
+    pub fn has_following(&self) -> bool {
+        self.current().is_some_and(|now| self.neighbour(&now, 1).is_some())
+    }
+
+    /// Whether the list goes on with another song.
+    pub fn has_next(&self) -> bool {
+        self.current().is_some_and(|now| self.another(&target(&now), 1).is_some())
+    }
+
+    /// Play the library in a random order, beginning with another song than the
+    /// last one; `None` if it is empty.
     pub async fn play_random(&self) -> Option<Res<String>> {
         let mut tracks = (*self.library.tracks()).clone();
         for last in (1..tracks.len()).rev() {
             tracks.swap(last, rand::random_range(0..=last));
+        }
+        let before = self.current().map(|now| target(&now)).or_else(|| self.state.lock().stopped.clone());
+        let same = |before: &Target| tracks.first().is_some_and(|track| before.is(track));
+        if before.as_ref().is_some_and(same) {
+            tracks.rotate_left(1);
         }
         if tracks.is_empty() { None } else { Some(self.play(Target::Local(Arc::new(tracks), 0)).await) }
     }
@@ -584,8 +716,7 @@ impl Player {
 
     /// Open a source silently. The old item keeps playing meanwhile.
     async fn prepare(&self, source: Source, from: f64) -> Res<(Arc<Playback>, oneshot::Receiver<End>)> {
-        let speaker = self.speaker.lock().clone();
-        let (playback, end) = Playback::start(&self.audio, source, from, &speaker, true).await?;
+        let (playback, end) = Playback::start(&self.audio, source, from, &self.place(), true).await?;
         Ok((Arc::new(playback), end))
     }
 
@@ -599,6 +730,7 @@ impl Player {
             self.set_audible(old, false).await?;
         }
         let attempt = async {
+            self.open_way().await?;
             let status = self.web.play(&track).await?;
             if self.state.lock().interacting { self.web.set_playing(track.provider, false).await } else { Ok(status) }
         };
@@ -609,11 +741,16 @@ impl Player {
                 if same {
                     self.drop_current().await
                 } else {
+                    self.relay.lock().take();
                     self.settle().await
                 }
                 return Err(e);
             }
         };
+        // A page that was open before may still use the speaker of that time.
+        if self.relay.lock().is_some() {
+            self.audio.route(QUIET).await?;
+        }
         let (cover, trial) = (status.cover.clone(), status.trial);
         self.replace(Item::Web(tracks, status, Instant::now()), index, None).await;
         self.fetch_cover(&track, Some(cover));
@@ -631,7 +768,7 @@ impl Player {
             let mut s = self.state.lock();
             s.next_token += 1;
             s.user_paused = false;
-            (s.stopped, s.jump) = (None, None);
+            (s.stopped, s.jump, s.lost) = (None, None, None);
             s.error.clear();
             let token = s.next_token;
             s.now = Some(Arc::new(Mutex::new(Now { item, index, token })));
@@ -692,7 +829,7 @@ impl Player {
         }
         // A radio station has no end; reconnect a few times. Others may use
         // the player meanwhile.
-        if let Some(station) = same().and_then(|now| station(&now)) {
+        if let Some(station) = same().and_then(|now| station(&now)).filter(|_| self.place().is_there()) {
             for pause in [1, 3, 8] {
                 if self.state.lock().user_paused {
                     return; // Resuming connects again.
@@ -712,6 +849,9 @@ impl Player {
         }
         let _turn = self.control.lock().await;
         let Some(now) = same() else { return };
+        if matches!(end, End::Failed(_)) && !self.place().is_there() {
+            return self.suspend().await;
+        }
         if station(&now).is_some() {
             self.drop_current().await;
             self.state.lock().error = "在线音频连接已中断。".into();
@@ -736,7 +876,7 @@ impl Player {
                 }
                 Err(e) => {
                     error = e.to_string();
-                    target = next.after();
+                    target = self.another(&next, 1).or_else(|| next.after(1));
                 }
             }
         }
@@ -797,6 +937,9 @@ impl Player {
         if let Some(provider) = web_provider(&old).filter(|p| Some(*p) != next) {
             self.web.release(provider).await;
         }
+        if next.is_none() {
+            self.relay.lock().take();
+        }
         if let Some(playback) = playback(&old) {
             playback.stop();
         }
@@ -814,13 +957,6 @@ impl Player {
                 (me.changed)();
             }
         });
-    }
-
-    /// The picture of a song in a list, fetched when it is looked at.
-    pub fn fetch_track_cover(&self, track: &OnlineTrack) {
-        let own = track.provider == Provider::Server;
-        let art = if own { self.server.cover(&self.server_config(), track) } else { Some(track.artwork.clone()) };
-        self.fetch_cover(track, art);
     }
 
     /// Read the music folder again if the last look is older than `age`.
@@ -850,6 +986,7 @@ impl Player {
             self.drop_current().await;
         }
         self.web.close().await;
+        self.audio.close().await;
     }
 }
 
@@ -916,10 +1053,41 @@ impl Target {
         let known = artist.is_empty() || title.contains(artist.as_str());
         if known { format!("《{title}》") } else { format!("{artist}的《{title}》") }
     }
-    fn after(&self) -> Option<Self> {
-        match self {
-            Self::Local(tracks, i) => (i + 1 < tracks.len()).then(|| Self::Local(tracks.clone(), i + 1)),
-            Self::Online(tracks, i) => (i + 1 < tracks.len()).then(|| Self::Online(tracks.clone(), i + 1)),
+    fn is(&self, track: &LocalTrack) -> bool {
+        matches!(self, Self::Local(tracks, i) if tracks[*i].id == track.id)
+    }
+
+    /// The song before or after this one. A search finds the same song by many
+    /// singers, and whoever wants the next one wants to hear another.
+    fn beside(&self, step: isize) -> Option<Self> {
+        let mut next = self.following(step)?;
+        while step > 0 && self.is_version_of(&next) {
+            next = next.following(step)?;
         }
+        Some(next)
+    }
+
+    /// The same, or another version of the song before falling silent.
+    fn after(&self, step: isize) -> Option<Self> {
+        self.beside(step).or_else(|| self.following(step))
+    }
+
+    fn following(&self, step: isize) -> Option<Self> {
+        let place = |i: usize, count: usize| i.checked_add_signed(step).filter(|index| *index < count);
+        Some(match self {
+            Self::Local(tracks, i) => Self::Local(tracks.clone(), place(*i, tracks.len())?),
+            // Stations go round in a circle, as on any radio.
+            Self::Online(tracks, i) if tracks.len() > 1 && tracks[*i].provider == Provider::Radio => {
+                let next = (*i as isize + step).rem_euclid(tracks.len() as isize);
+                Self::Online(tracks.clone(), next as usize)
+            }
+            Self::Online(tracks, i) => Self::Online(tracks.clone(), place(*i, tracks.len())?),
+        })
+    }
+
+    fn is_version_of(&self, other: &Self) -> bool {
+        let (Self::Online(a, i), Self::Online(b, j)) = (self, other) else { return false };
+        let (one, two) = (&a[*i], &b[*j]);
+        one.provider != Provider::Radio && library::plain_title(&one.title) == library::plain_title(&two.title)
     }
 }

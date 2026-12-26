@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#1b1d30">
+  <title>登录 · Paper Agent</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+</head>
+<body class="entrance">
+<form id="login" class="card" hidden>
+  <header><img src="/static/icon.svg" alt="" width="44" height="44">
+    <div class="grow"><h1>Paper Agent</h1><p id="about"></p></div></header>
+  <input name="username" value="paper-agent" autocomplete="username" hidden>
+  <label class="field"><span id="label">访问密码</span><input name="password" type="password" maxlength="100" required autofocus></label>
+  <label class="field" id="twice"><span>再次输入</span><input name="again" type="password" maxlength="100" autocomplete="new-password"></label>
+  <button class="primary">登录</button>
+  <p id="problem" class="note bad" role="alert"></p>
+  <p id="forgotten" class="note">忘记密码时，在主机上运行 <code>sudo paper-agent reset-password</code>，再重新打开本页。</p>
+</form>
+<script src="/static/login.js"></script>
+</body>
+</html>

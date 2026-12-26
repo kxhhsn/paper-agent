@@ -28,7 +28,7 @@ use symphonia::core::units::{Time, TimeBase};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
-use super::{Audio, Output, Position, Spec, Use, float_bytes};
+use super::{Audio, Output, Place, Position, Spec, Use, float_bytes};
 use crate::util::{Fail, Res};
 
 pub enum Source {
@@ -87,6 +87,8 @@ pub enum End {
 /// One item being played.
 pub struct Playback {
     output: Arc<Output>,
+    place: Place,
+    ended: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     pub seconds: f64,
     /// Where in the song it began.
@@ -105,8 +107,9 @@ impl Playback {
     /// Open and start `source` at a second of it. The receiver reports when
     /// it ends by itself.
     pub async fn start(
-        audio: &Audio, source: Source, from: f64, speaker: &str, paused: bool,
+        audio: &Audio, source: Source, from: f64, place: &Place, paused: bool,
     ) -> Res<(Self, oneshot::Receiver<End>)> {
+        place.check()?;
         let live = matches!(source, Source::Stream(_));
         let cancel = Arc::new(AtomicBool::new(false));
         let (opened, wait_opened) = oneshot::channel::<Result<(Spec, f64), String>>();
@@ -114,6 +117,8 @@ impl Playback {
         let (end, on_end) = oneshot::channel();
         let runtime = tokio::runtime::Handle::current();
         let stop = cancel.clone();
+        let ended = Arc::new(AtomicBool::new(false));
+        let over = ended.clone();
         std::thread::Builder::new()
             .name("decoder".into())
             .spawn(move || {
@@ -131,10 +136,14 @@ impl Playback {
                 let work = AssertUnwindSafe(|| decode(&mut *decoder, first, &output, &stop));
                 let result = catch_unwind(work).unwrap_or_else(|_| Err("这个音乐文件无法解码。".into()));
                 let end_state = match result {
-                    Ok(true) => runtime.block_on(output.finished()).map_err(|e| e.to_string()),
-                    Ok(false) => return,
+                    // Nobody stopped it, so the device did.
+                    Ok(done) if done || !stop.load(Ordering::Relaxed) => {
+                        runtime.block_on(output.finished()).map_err(|e| e.to_string())
+                    }
+                    Ok(_) => return,
                     Err(e) => Err(e),
                 };
+                over.store(true, Ordering::Relaxed);
                 let _ = end.send(end_state.map_or_else(End::Failed, |_| End::Finished));
             })
             .map_err(|_| Fail::Platform("音乐播放器启动失败。".into()))?;
@@ -145,7 +154,7 @@ impl Playback {
             Ok(Ok(Err(e))) => return Err(Fail::Platform(e)),
             _ => return Err(Fail::Platform("等待音频超时。".into())),
         };
-        let output = Arc::new(audio.open(spec, speaker, Use::Music).await?);
+        let output = Arc::new(audio.open_at(spec, place, Use::Music).await?);
         if paused {
             output.pause(true).await?;
         }
@@ -153,13 +162,19 @@ impl Playback {
         std::mem::forget(waiting);
         let mut position = Position::default();
         position.run(!paused);
-        Ok((Self { output, cancel, seconds, from, position: Mutex::new(position) }, on_end))
+        let position = Mutex::new(position);
+        Ok((Self { output, place: place.clone(), ended, cancel, seconds, from, position }, on_end))
     }
 
     pub async fn pause(&self, paused: bool) -> Res<()> {
         self.output.pause(paused).await?;
         self.refresh(!paused).await;
         Ok(())
+    }
+
+    /// Whether it can go on at this place.
+    pub fn is_at(&self, place: &Place) -> bool {
+        self.place.is(place) && !self.ended.load(Ordering::Relaxed)
     }
 
     /// Synchronise the position with the sound server.
@@ -601,6 +616,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_format_plays_to_its_end() {
+        let here = Place::Speaker(String::new());
         let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media");
         // MP3 pads its first and last frame.
         for (name, length) in [
@@ -612,7 +628,7 @@ mod tests {
             ("tone.wav", 0.6),
         ] {
             let source = Source::File(media.join(name));
-            let (playback, end) = Playback::start(&Audio::silent(50.0), source, 0.0, "", false).await.unwrap();
+            let (playback, end) = Playback::start(&Audio::silent(50.0), source, 0.0, &here, false).await.unwrap();
             assert!((playback.seconds - length).abs() < 0.1, "{name}: {}", playback.seconds);
             assert_eq!(timeout(Duration::from_secs(3), end).await.expect(name), Ok(End::Finished), "{name}");
             let heard = playback.output.heard().await.unwrap().as_secs_f64();
@@ -621,11 +637,12 @@ mod tests {
         let broken = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(broken.path(), b"no music at all").unwrap();
         let broken = Source::File(broken.path().into());
-        assert!(Playback::start(&Audio::silent(50.0), broken, 0.0, "", false).await.is_err());
+        assert!(Playback::start(&Audio::silent(50.0), broken, 0.0, &here, false).await.is_err());
     }
 
     #[tokio::test]
     async fn songs_can_begin_in_the_middle() {
+        let here = Place::Speaker(String::new());
         let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media");
         for name in ["tone.opus", "tone.ogg", "tone.mp3", "tone.flac", "tone.m4a", "tone.wav"] {
             let data = std::fs::read(media.join(name)).unwrap();
@@ -639,7 +656,7 @@ mod tests {
             let whole = name == "tone.m4a";
             let sources = [Some(Source::File(media.join(name))), (!whole).then_some(Source::Stream(download))];
             for source in sources.into_iter().flatten() {
-                let started = Playback::start(&Audio::silent(50.0), source, 0.4, "", false).await;
+                let started = Playback::start(&Audio::silent(50.0), source, 0.4, &here, false).await;
                 let (playback, end) = started.unwrap_or_else(|e| panic!("{name}: {e}"));
                 assert!((0.4..0.7).contains(&playback.position()), "{name}: {}", playback.position());
                 assert_eq!(timeout(Duration::from_secs(3), end).await.expect(name), Ok(End::Finished), "{name}");

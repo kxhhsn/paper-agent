@@ -1,20 +1,24 @@
 //! Permission to read the keys of remotes and to use the USB port of a screen.
 //!
 //! Both are granted by one small file of device rules. Installing it needs an
-//! administrator, whom the desktop asks for with its own dialog.
+//! administrator, whom the desktop asks for with its own dialog. On a computer
+//! without a desktop the system does it whenever it starts the service.
 
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use serde_json::Value;
+
+use crate::paths::Paths;
 use crate::settings::bluetooth_address;
 use crate::util::{Res, input, service};
 
 /// After the desktop's own rules for power keys and before the seat's.
 const RULES: &str = "/etc/udev/rules.d/71-paper-agent.rules";
-/// USB numbers of the supported boards: Espressif's own port, whose product
-/// depends on what is running, and the two chips of the M5Paper.
-const CHIPS: [(&str, &str); 3] = [("303a", ""), ("10c4", "ea60"), ("1a86", "55d4")];
+/// USB vendor of the supported boards: Espressif's own port, whose product
+/// depends on what is running.
+const CHIP: &str = "303a";
 
 /// What a rule can match: a Bluetooth address, or the name of a receiver
 /// without anything that has a meaning in a rule.
@@ -29,18 +33,20 @@ fn subject(remote: &str) -> Option<String> {
     }
 }
 
-fn rules(remotes: &[String]) -> String {
+/// The rules for whoever sits at this computer, or for the `owner` of a service.
+fn rules(remotes: &[String], owner: Option<u32>) -> String {
+    let grant = match owner {
+        Some(user) => format!("OWNER=\"{user}\", MODE=\"0660\""),
+        None => "TAG+=\"uaccess\"".into(),
+    };
     let mut text = String::from(
         "# Installed by Paper Agent. Gives the user at this computer access to an\n\
          # e-paper board on the USB port, and keeps modem software away from it.\n",
     );
-    for (vendor, product) in CHIPS {
-        let product = if product.is_empty() { String::new() } else { format!(" ATTRS{{idProduct}}==\"{product}\",") };
-        text.push_str(&format!(
-            "ACTION!=\"remove\", SUBSYSTEM==\"tty\", ATTRS{{idVendor}}==\"{vendor}\",{product} TAG+=\"uaccess\", \
-             ENV{{ID_MM_DEVICE_IGNORE}}=\"1\"\n"
-        ));
-    }
+    text.push_str(&format!(
+        "ACTION!=\"remove\", SUBSYSTEM==\"tty\", ATTRS{{idVendor}}==\"{CHIP}\", {grant}, \
+         ENV{{ID_MM_DEVICE_IGNORE}}=\"1\"\n"
+    ));
     let mut subjects: Vec<String> = remotes.iter().filter_map(|r| subject(r)).collect();
     subjects.sort();
     subjects.dedup();
@@ -49,7 +55,7 @@ fn rules(remotes: &[String]) -> String {
     }
     for subject in subjects {
         text.push_str(&format!(
-            "ACTION!=\"remove\", SUBSYSTEM==\"input\", KERNEL==\"event*\", {subject}, TAG+=\"uaccess\", \
+            "ACTION!=\"remove\", SUBSYSTEM==\"input\", KERNEL==\"event*\", {subject}, {grant}, \
              TAG-=\"power-switch\", ENV{{KEYBOARD_KEY_70066}}=\"f24\", RUN{{builtin}}+=\"keyboard\"\n"
         ));
     }
@@ -58,14 +64,20 @@ fn rules(remotes: &[String]) -> String {
 
 /// Whether the installed rules cover these remotes. A screen on USB that may
 /// not be used is noticed when it is there.
-pub fn is_installed(remotes: &[String]) -> bool {
-    covers(&fs::read_to_string(RULES).unwrap_or_default(), remotes)
+pub fn is_installed(remotes: &[String], owner: Option<u32>) -> bool {
+    covers(&fs::read_to_string(RULES).unwrap_or_default(), remotes, owner)
 }
 
-fn covers(installed: &str, remotes: &[String]) -> bool {
+/// The user this program runs as.
+pub fn myself() -> u32 {
+    // SAFETY: only asks for a number.
+    unsafe { libc::geteuid() }
+}
+
+fn covers(installed: &str, remotes: &[String], owner: Option<u32>) -> bool {
     // Rules for a remote that is not used any more do no harm.
     let wanted = |line: &&str| line.contains("SUBSYSTEM==\"input\"");
-    rules(remotes).lines().filter(wanted).all(|line| installed.lines().any(|l| l == line))
+    rules(remotes, owner).lines().filter(wanted).all(|line| installed.lines().any(|l| l == line))
 }
 
 /// Ask for permission. The dialog belongs to the desktop.
@@ -82,13 +94,39 @@ pub async fn request(remotes: &[String]) -> Res<()> {
     }
 }
 
+/// The same for a service, before the system starts it: the remotes are those
+/// in its settings, and the devices belong to its user.
+pub fn install_for_service(paths: &Paths, user: &str) -> i32 {
+    let Some(owner) = user_id(user) else {
+        eprintln!("unknown user {user}");
+        return 2;
+    };
+    let config = fs::read(paths.config()).ok().and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+    let remotes = config.as_ref().and_then(|c| c["remotes"].as_array()).map(Vec::as_slice).unwrap_or_default();
+    let remotes = remotes.iter().filter_map(|r| r["address"].as_str()).filter(|r| subject(r).is_some());
+    write(&rules(&remotes.take(16).map(String::from).collect::<Vec<_>>(), Some(owner)))
+}
+
+fn user_id(name: &str) -> Option<u32> {
+    let users = fs::read_to_string("/etc/passwd").ok()?;
+    let user = users.lines().map(|line| line.split(':').collect::<Vec<_>>()).find(|user| user[0] == name)?;
+    user.get(2)?.parse().ok()
+}
+
 /// The part that runs as administrator: write the file and apply it.
 pub fn install(remotes: &[String]) -> i32 {
     if remotes.len() > 16 || !remotes.iter().all(|r| subject(r).is_some()) {
         return 2;
     }
+    write(&rules(remotes, None))
+}
+
+fn write(rules: &str) -> i32 {
+    if fs::read_to_string(RULES).is_ok_and(|installed| installed == rules) {
+        return 0;
+    }
     let folder = Path::new(RULES).parent().expect("has a folder");
-    if fs::create_dir_all(folder).and_then(|_| fs::write(RULES, rules(remotes))).is_err() {
+    if fs::create_dir_all(folder).and_then(|_| fs::write(RULES, rules)).is_err() {
         eprintln!("cannot write {RULES}");
         return 1;
     }
@@ -109,8 +147,8 @@ mod tests {
 
     #[test]
     fn rules_name_the_remotes_exactly() {
-        assert!(!rules(&[]).contains("SUBSYSTEM==\"input\""));
-        let text = rules(&list(&["AA:BB:CC:DD:EE:FF", "input:2.4G Receiver", "input:x\", RUN+=\"sh"]));
+        assert!(!rules(&[], None).contains("SUBSYSTEM==\"input\""));
+        let text = rules(&list(&["AA:BB:CC:DD:EE:FF", "input:2.4G Receiver", "input:x\", RUN+=\"sh"]), None);
         assert!(
             text.contains("ATTRS{uniq}==\"aa:bb:cc:dd:ee:ff\"") && text.contains("ATTRS{name}==\"2.4G Receiver*\"")
         );
@@ -123,19 +161,28 @@ mod tests {
     fn rules_of_version_1_0_are_still_good_for_a_remote() {
         let old = "ACTION!=\"remove\", SUBSYSTEM==\"input\", KERNEL==\"event*\", ATTRS{uniq}==\"aa:bb:cc:dd:ee:ff\", \
                    TAG+=\"uaccess\", TAG-=\"power-switch\", ENV{KEYBOARD_KEY_70066}=\"f24\", RUN{builtin}+=\"keyboard\"\n";
-        assert!(covers(old, &list(&["AA:BB:CC:DD:EE:FF"])) && covers("", &[]));
-        assert!(!covers(old, &list(&["AA:BB:CC:DD:EE:00"])));
+        assert!(covers(old, &list(&["AA:BB:CC:DD:EE:FF"]), None) && covers("", &[], None));
+        assert!(!covers(old, &list(&["AA:BB:CC:DD:EE:00"]), None));
+        // A service gets nothing from rules for whoever sits at the computer.
+        assert!(!covers(old, &list(&["AA:BB:CC:DD:EE:FF"]), Some(999)));
     }
 
     #[test]
     fn udev_accepts_the_rules() {
-        let file = tempfile::Builder::new().suffix(".rules").tempfile().unwrap();
-        fs::write(file.path(), rules(&list(&["AA:BB:CC:DD:EE:FF", "input:2.4G Receiver"]))).unwrap();
-        // Older versions have no such check.
-        if let Ok(output) = Command::new("udevadm").arg("verify").arg(file.path()).output()
-            && !String::from_utf8_lossy(&output.stderr).contains("Unknown command")
-        {
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        for owner in [None, Some(999)] {
+            let file = tempfile::Builder::new().suffix(".rules").tempfile().unwrap();
+            fs::write(file.path(), rules(&list(&["AA:BB:CC:DD:EE:FF", "input:2.4G Receiver"]), owner)).unwrap();
+            // Older versions have no such check.
+            if let Ok(output) = Command::new("udevadm").arg("verify").arg(file.path()).output()
+                && !String::from_utf8_lossy(&output.stderr).contains("Unknown command")
+            {
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            }
         }
+    }
+
+    #[test]
+    fn the_user_of_a_service_is_found_by_name() {
+        assert_eq!((user_id("root"), user_id("nobody-of-that-name")), (Some(0), None));
     }
 }

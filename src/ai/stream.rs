@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use reqwest::RequestBuilder;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -14,15 +15,21 @@ const FIRST: Duration = Duration::from_secs(90);
 const NEXT: Duration = Duration::from_secs(45);
 const LIMIT: usize = 4 * 1024 * 1024;
 
+/// Why there is no answer. The status is 0 if it was in the answer itself.
 fn refusal(online: bool, status: u16) -> Fail {
     Fail::Service(match status {
         404 if !online => "本机没有这个对话模型，请在“AI 模型”页重新选择。".into(),
+        0 if !online => "无法完成本地模型请求。".into(),
         _ if !online => format!("无法完成本地模型请求（HTTP {status}）。"),
         401 | 403 => "在线 AI 未授权，请检查密钥和模型访问权限。".into(),
         429 => "在线 AI 达到频率或额度限制。".into(),
         300..=399 => "在线 AI 地址发生重定向，请填写最终 API 地址。".into(),
         _ => "在线 AI 请求失败，请检查接口地址和模型名。".into(),
     })
+}
+
+fn broken(online: bool) -> Fail {
+    Fail::Service(if online { "无法连接在线 AI 服务，或请求超时。" } else { "无法完成本地模型请求。" }.into())
 }
 
 /// Collects the pieces of a streamed chat message.
@@ -35,6 +42,27 @@ struct Collector {
 }
 
 impl Collector {
+    /// Take one line of the answer and return the visible text in it.
+    fn read(&mut self, line: &[u8], online: bool) -> Res<String> {
+        let line = line.trim_ascii();
+        let line = if online { line.strip_prefix(b"data:").unwrap_or(line).trim_ascii() } else { line };
+        self.finished |= line == b"[DONE]";
+        let Ok(event) = serde_json::from_slice::<Value>(line) else { return Ok(String::new()) };
+        if event.get("error").is_some_and(|e| !e.is_null()) {
+            return Err(refusal(online, 0));
+        }
+        let piece = if online {
+            let choice = &event["choices"][0];
+            self.finished |= choice["finish_reason"].is_string();
+            // A service without streaming answers with a whole message.
+            if choice["delta"].is_object() { &choice["delta"] } else { &choice["message"] }
+        } else {
+            self.finished |= event["done"] == true;
+            &event["message"]
+        };
+        Ok(self.add(piece))
+    }
+
     /// Add a piece and return its visible text.
     fn add(&mut self, piece: &Value) -> String {
         if let Some(text) = piece["reasoning_content"].as_str() {
@@ -78,19 +106,61 @@ impl Ai {
         &self, config: &Config, messages: &[Value], tools: &[Value], text: mpsc::Sender<String>,
     ) -> Res<Message> {
         let online = config.online_chat();
-        let broken = || {
-            Fail::Service(
-                if online {
-                    "无法连接在线 AI 服务，或请求超时。"
-                } else {
-                    "无法完成本地模型请求。"
-                }
-                .into(),
-            )
-        };
         // A model without tools still answers questions.
         let tools = if self.refuses_tools(config) { &[] } else { tools };
-        let (request, key) = if online {
+        let (request, key) = self.streamed(config, messages, tools)?;
+        let mut response =
+            timeout(FIRST, request.send()).await.map_err(|_| broken(online))?.map_err(|_| broken(online))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            if !tools.is_empty() {
+                let raw = crate::http::body(response, 64 * 1024).await.unwrap_or_default();
+                if self.note_refusal(config, status, &String::from_utf8_lossy(&raw)) {
+                    return Box::pin(self.chat_stream(config, messages, &[], text)).await;
+                }
+            }
+            return Err(refusal(online, status));
+        }
+        let mut collector = Collector::default();
+        let mut buffer: Vec<u8> = Vec::new();
+        let (mut total, mut patience, mut last) = (0, FIRST, false);
+        while !last {
+            let chunk = timeout(patience, response.chunk()).await;
+            patience = NEXT;
+            match chunk.map_err(|_| broken(online))?.map_err(|_| broken(online))? {
+                Some(chunk) => {
+                    total += chunk.len();
+                    buffer.extend_from_slice(&chunk);
+                }
+                None => {
+                    buffer.push(b'\n');
+                    last = true;
+                }
+            }
+            if total > LIMIT {
+                return service("回答内容过长。");
+            }
+            while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=end).collect();
+                let part = collector.read(&line, online)?;
+                if !key.is_empty() && collector.content.contains(&key) {
+                    return service("在线 AI 没有返回可用的回答。");
+                }
+                if !part.is_empty() {
+                    // Nobody listening is fine; the message is still complete.
+                    let _ = text.send(part).await;
+                }
+            }
+        }
+        if !collector.finished && collector.content.is_empty() && collector.calls.is_empty() {
+            return Err(broken(online));
+        }
+        Ok(collector.message())
+    }
+
+    /// The request for a streamed answer, and the key that must not show up in it.
+    fn streamed(&self, config: &Config, messages: &[Value], tools: &[Value]) -> Res<(RequestBuilder, String)> {
+        let (request, key) = if config.online_chat() {
             let (base, key) = self.keys.credentials(config, Role::Chat)?;
             let body = super::online::chat_request(&config.online_model, messages, tools, true);
             let client = if base.starts_with("http://") { self.http.lan() } else { self.http.web() };
@@ -103,80 +173,7 @@ impl Ai {
             }
             (self.http.lan().post(format!("{}/api/chat", config.ollama_url)).body(body.to_string()), String::new())
         };
-        let request = request.header("Content-Type", "application/json");
-        let response = timeout(FIRST, request.send()).await.map_err(|_| broken())?.map_err(|_| broken())?;
-        let status = response.status().as_u16();
-        if status != 200 && !tools.is_empty() {
-            let raw = crate::http::body(response, 64 * 1024).await.unwrap_or_default();
-            if self.note_refusal(config, status, &String::from_utf8_lossy(&raw)) {
-                return Box::pin(self.chat_stream(config, messages, &[], text)).await;
-            }
-            return Err(refusal(online, status));
-        }
-        if status != 200 {
-            return Err(refusal(online, status));
-        }
-        let mut response = response;
-        let mut collector = Collector::default();
-        let mut buffer: Vec<u8> = Vec::new();
-        let mut total = 0;
-        let mut patience = FIRST;
-        loop {
-            let chunk = timeout(patience, response.chunk()).await.map_err(|_| broken())?.map_err(|_| broken())?;
-            patience = NEXT;
-            let last = chunk.is_none();
-            match chunk {
-                Some(chunk) => {
-                    total += chunk.len();
-                    buffer.extend_from_slice(&chunk);
-                }
-                None => buffer.push(b'\n'),
-            }
-            if total > LIMIT {
-                return service("回答内容过长。");
-            }
-            while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = buffer.drain(..=end).collect();
-                let line = line.trim_ascii();
-                let line = if online { line.strip_prefix(b"data:").unwrap_or(line).trim_ascii() } else { line };
-                if line == b"[DONE]" {
-                    collector.finished = true;
-                    continue;
-                }
-                let Ok(event) = serde_json::from_slice::<Value>(line) else { continue };
-                if event.get("error").is_some_and(|e| !e.is_null()) {
-                    return service(if online {
-                        "在线 AI 请求失败，请检查接口地址和模型名。"
-                    } else {
-                        "无法完成本地模型请求。"
-                    });
-                }
-                let piece = if online {
-                    let choice = &event["choices"][0];
-                    collector.finished |= choice["finish_reason"].is_string();
-                    // A service without streaming answers with a whole message.
-                    if choice["delta"].is_object() { &choice["delta"] } else { &choice["message"] }
-                } else {
-                    collector.finished |= event["done"] == true;
-                    &event["message"]
-                };
-                let part = collector.add(piece);
-                if !key.is_empty() && collector.content.contains(&key) {
-                    return service("在线 AI 没有返回可用的回答。");
-                }
-                if !part.is_empty() {
-                    // Nobody listening is fine; the message is still complete.
-                    let _ = text.send(part).await;
-                }
-            }
-            if last {
-                break;
-            }
-        }
-        if !collector.finished && collector.content.is_empty() && collector.calls.is_empty() {
-            return Err(broken());
-        }
-        Ok(collector.message())
+        Ok((request.header("Content-Type", "application/json"), key))
     }
 }
 
@@ -277,14 +274,29 @@ impl Sentences {
     }
 }
 
-/// Markdown that would be read out or shown literally.
+/// Markdown that would be read out or shown literally, and little pictures
+/// that no voice can say and no screen has.
 fn is_mark(c: char) -> bool {
-    matches!(c, '*' | '#' | '`')
+    matches!(c, '*' | '#' | '`' | '\u{200d}' | '\u{20e3}' | '\u{fe0f}')
+        || matches!(c, '\u{2600}'..='\u{27bf}' | '\u{2b00}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}')
+}
+
+/// The text without marks and pictures.
+pub fn plain(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    for c in text.chars().filter(|c| !is_mark(*c)) {
+        // “祝你快乐 🎄。” leaves no space behind.
+        if matches!(c, '。' | '，' | '！' | '？' | '；' | '：') {
+            plain.truncate(plain.trim_end_matches(' ').len());
+        }
+        plain.push(c);
+    }
+    plain
 }
 
 /// Remove Markdown marks, surrounding space and lines without any words.
 fn tidy(text: &str) -> String {
-    let plain: String = text.chars().filter(|c| !is_mark(*c)).collect();
+    let plain = plain(text);
     let lines: Vec<&str> = plain.lines().map(str::trim).filter(|l| l.chars().any(char::is_alphanumeric)).collect();
     lines.join("\n")
 }
@@ -346,6 +358,7 @@ mod tests {
         );
         assert_eq!(feed(&["<think>没有结束"]), Vec::<String>::new());
         assert_eq!(feed(&["# 标题\n\n---\n内容"]), ["标题", "内容"]);
+        assert_eq!(feed(&["晚安，做个好梦 🌙。祝你圣诞快乐 🎄！❤️"]), ["晚安，做个好梦。", "祝你圣诞快乐！"]);
     }
 
     #[test]

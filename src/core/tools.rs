@@ -14,15 +14,24 @@ use serde_json::{Map, Value, json};
 
 use super::Core;
 use crate::config::Config;
-use crate::intents::{self, MusicAction, WeatherAsk};
+use crate::intents::{self, Loudness, MusicAction, WeatherAsk};
 use crate::mcp::schema;
+use crate::memory::Turn;
 use crate::queries;
 use crate::quotes::{self, Quote};
 use crate::recall;
 use crate::render::scene::Clock;
 use crate::sources::{Access, Kind, Source};
-use crate::util::{Fail, Res, clip, mcp};
+use crate::util::{Fail, Res, chars, clip, mcp};
 use crate::weather;
+
+fn refuse<T>() -> Res<T> {
+    Err(Fail::Input("用户这句话没有要求这样做".into()))
+}
+
+fn unknown_quote() -> Fail {
+    Fail::Service("没有查到这个行情，请确认名称或代码".into())
+}
 
 struct Tool {
     name: &'static str,
@@ -46,7 +55,41 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         description,
         schema: json!({"type": "object", "properties": properties, "additionalProperties": false, "required": required}),
     };
+    let kinds = json!({"type": "string", "maxLength": 16, "enum": Kind::ALL.map(Kind::id),
+        "description": "weather 天气，shares 股票基金和指数，rates 外汇和贵金属，coins 加密货币"});
     vec![
+        tool(
+            "show_page",
+            "device",
+            "让屏幕打开一个页面。用户要求屏幕显示、打开、切换到某个页面、城市或行情时使用。锁屏、息屏、待机都是 clock。",
+            json!({"page": {"type": "string", "maxLength": 16, "enum": ["home", "weather", "forecast", "quotes", "music", "songs", "clock", "calendar"],
+                    "description": "home 首页，forecast 未来几天，quotes 行情，music 正在播放，songs 歌单，calendar 日历"},
+                "name": {"type": "string", "maxLength": 40, "description": "指定城市或行情时才填，例如 上海、比特币"}}),
+            &["page"],
+        ),
+        tool(
+            "volume",
+            "device",
+            "调整音量或静音。",
+            json!({"change": {"type": "string", "maxLength": 8, "enum": ["up", "down", "mute", "unmute", "set"]},
+                "percent": {"type": "integer", "minimum": 0, "maximum": 100, "description": "change 为 set 时的音量"}}),
+            &["change"],
+        ),
+        tool(
+            "music_place",
+            "device",
+            "选择由电脑还是 NOTE4 播放音乐。",
+            json!({"place": {"type": "string", "maxLength": 8, "enum": ["computer", "note4"]}}),
+            &["place"],
+        ),
+        tool(
+            "data_source",
+            "device",
+            "查看或更换天气、行情的数据来源（信息源）。",
+            json!({"kind": kinds, "name": {"type": "string", "maxLength": 40,
+                "description": "来源的名称；用户只说换一个就填 next；只想知道有哪些就不填"}}),
+            &["kind"],
+        ),
         tool("music_status", "music", "查询正在播放的歌曲。", json!({}), &[]),
         tool(
             "music_control",
@@ -54,6 +97,14 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
             "播放音乐用 action=play，query 填歌名或歌手；也可以暂停、继续、切歌、停止、快进（forward）、后退（rewind）、从头放（restart），或用 switch 切换音源。用户只说了心情或场景时，由你选一首合适的歌。",
             json!({"action": action, "query": query, "source": source, "seconds": seconds}),
             &["action"],
+        ),
+        tool(
+            "music_list",
+            "music",
+            "列出一个音源里有什么：radio 是电台，local 是本地歌曲，netease、qq、kugou 是热歌榜。用户问有哪些电台、有什么歌时使用。",
+            json!({"source": {"type": "string", "maxLength": 16,
+                "enum": ["local", "server", "radio", "netease", "qq", "kugou"]}}),
+            &["source"],
         ),
         tool(
             "weather",
@@ -95,7 +146,7 @@ pub struct ToolLog {
 
 impl ToolLog {
     pub fn note(&self, name: &str, ok: bool) {
-        let at = jiff::ZonedDateTime::now().strftime("%H:%M:%S").to_string();
+        let at = crate::localtime::now().strftime("%H:%M:%S").to_string();
         let entry = json!({"name": name, "ok": ok, "at": at});
         self.last.lock().insert(name.to_string(), entry.clone());
         let mut recent = self.recent.lock();
@@ -112,6 +163,7 @@ impl Core {
             .iter()
             .filter(|t| config.allows(t.group) && !config.tools_off.iter().any(|name| name == t.name))
             .filter(|t| t.group != "memory" || config.memory_enabled)
+            .filter(|t| t.name != "music_place" || config.has_note())
             .map(|t| define(format!("{PREFIX}{}", t.name), t.description, &t.schema))
             .collect();
         let queries = self.queries.list();
@@ -130,7 +182,7 @@ impl Core {
             .collect();
         let endpoints: Map<String, Value> =
             self.queries.list().iter().filter_map(|q| Some((q.id.clone(), named(&q.alias())?))).collect();
-        json!({"tools": tools, "endpoints": endpoints, "prompts": crate::prompts::public(),
+        json!({"tools": tools, "endpoints": endpoints, "prompt": crate::prompts::DEFAULT,
                "recent": self.tool_log.recent.lock().iter().collect::<Vec<_>>()})
     }
 
@@ -153,34 +205,34 @@ impl Core {
 
     async fn execute(&self, name: &str, arguments: &Map<String, Value>, transcript: &str) -> Res<Value> {
         let text = |key: &str| arguments.get(key).and_then(Value::as_str).unwrap_or("").trim();
-        let refuse = || Err(Fail::Input("用户这句话没有要求这样做".into()));
         Ok(match name {
             "music_status" => {
                 let m = self.player.snapshot();
                 json!({"title": m.title, "artist": m.artist, "album": m.album, "source": m.source_label,
-                       "playing": m.playing, "paused": m.paused, "position_seconds": m.position.round(),
+                       // It is only quiet while somebody talks.
+                       "playing": !m.title.is_empty() && !m.paused, "paused": m.paused,
+                       "position_seconds": m.position.round(),
                        "duration_seconds": m.duration.round()})
             }
-            "music_control" => {
-                let Some(action) = MusicAction::parse(text("action")) else { return refuse() };
-                // A model may choose the song, but not whether to play one.
-                let said = intents::music_command(transcript).map(|(said, _)| said);
-                let asked = said == Some(action) || intents::music_action_supported(action, transcript);
-                if intents::refuses(transcript) || !asked {
-                    return refuse();
-                }
-                let source = if text("source").is_empty() { "auto" } else { text("source") };
-                let seconds = arguments.get("seconds").and_then(Value::as_u64).unwrap_or(10).min(600).to_string();
-                let query = match action {
-                    MusicAction::Forward | MusicAction::Rewind => &seconds,
-                    MusicAction::Switch => source.trim_start_matches("auto"),
-                    _ => text("query"),
-                };
-                match self.control_music(action, query, source).await? {
-                    Outcome::Done(text) => json!(text),
-                    Outcome::Nothing(text) => return Err(Fail::Platform(text)),
-                }
+            "music_control" => self.control_as_asked(arguments, transcript).await?,
+            "show_page" => json!(self.show_page(text("page"), text("name")).await?),
+            "volume" | "music_place" | "data_source" if !intents::device_action_supported(name, transcript) => {
+                return refuse();
             }
+            "volume" => {
+                let percent = arguments.get("percent").and_then(Value::as_u64).unwrap_or(50).min(100);
+                let change = match text("change") {
+                    "up" => Loudness::Up,
+                    "down" => Loudness::Down,
+                    "mute" => Loudness::Mute,
+                    "unmute" => Loudness::Unmute,
+                    _ => Loudness::To(percent as u8),
+                };
+                json!(self.set_loudness(change).await?)
+            }
+            "music_place" => json!(self.move_music(text("place") == "note4", false).await?),
+            "data_source" => self.change_source(text("kind"), text("name"))?,
+            "music_list" => self.list_music(text("source")).await?,
             "weather" => {
                 if intents::weather_negated(transcript) {
                     return refuse();
@@ -190,47 +242,12 @@ impl Core {
                 value["days"] = json!(report.coming());
                 value
             }
-            "quote" => match self.look_up(text("symbol")).await {
-                Some((quote, stale)) => quotes::projection(&quote, stale),
-                None => return Err(Fail::Service("没有查到这个行情，请确认名称或代码".into())),
-            },
-            "quote_history" => {
-                let found = self.look_up(text("symbol")).await;
-                let Some((quote, _)) = found else {
-                    return Err(Fail::Service("没有查到这个行情，请确认名称或代码".into()));
-                };
-                let symbol = quotes::symbol(&quote).to_string();
-                let listed = self.state.lock().quotes.iter().any(|q| quotes::symbol(q) == symbol);
-                let history = if listed {
-                    self.load_history(&symbol).await;
-                    self.state.lock().histories.get(&symbol).cloned().unwrap_or_default()
-                } else {
-                    quotes::public::history(self.market(&self.config()), Some(&quote), &symbol).await
-                };
-                quotes::samples(&history)
+            "quote" => {
+                let (quote, stale) = self.look_up(text("symbol")).await.ok_or_else(unknown_quote)?;
+                quotes::projection(&quote, stale)
             }
-            "memory_find" => {
-                if !self.config().memory_enabled {
-                    return refuse();
-                }
-                let now = jiff::ZonedDateTime::now();
-                let span = recall::span(text("when"), &now).or_else(|| recall::span(transcript, &now));
-                if text("keyword").is_empty() && span.is_none() {
-                    return refuse();
-                }
-                let all = self.memory.all()?;
-                let (found, elsewhere) = recall::look(&all, text("keyword"), span, 5);
-                let turns: Vec<Value> = found
-                    .turns
-                    .iter()
-                    .map(|t| json!({"time": recall::moment(t.at, &now), "user": t.transcript, "assistant": t.reply}))
-                    .collect();
-                let mut value = json!({"facts": found.facts, "conversations": turns});
-                if elsewhere {
-                    value["note"] = json!("用户说的那段时间里没有找到，这些是其他时间的。");
-                }
-                value
-            }
+            "quote_history" => self.recent_prices(text("symbol")).await?,
+            "memory_find" => self.find_memory(text("keyword"), text("when"), transcript)?,
             _ => {
                 let query = self.queries.list().into_iter().find(|q| q.model_enabled && q.alias() == name);
                 let Some(query) = query else { return refuse() };
@@ -241,6 +258,80 @@ impl Core {
         })
     }
 
+    /// A model may choose the song, but not whether to play one. After an
+    /// offer the user only has to agree.
+    async fn control_as_asked(&self, arguments: &Map<String, Value>, transcript: &str) -> Res<Value> {
+        let text = |key: &str| arguments.get(key).and_then(Value::as_str).unwrap_or("").trim();
+        let Some(action) = MusicAction::parse(text("action")) else { return refuse() };
+        let said = intents::music_command(transcript).map(|(said, _)| said);
+        // There are more ways to ask for another song than words listed here,
+        // and it does no harm.
+        let another = matches!(action, MusicAction::Next | MusicAction::Previous) && !self.player.is_idle();
+        let last = self.last_answer();
+        // “好啊”, “第二个” and “都行” accept an offer.
+        let accepted = action == MusicAction::Play
+            && chars(transcript) <= 14
+            && last.as_ref().is_some_and(|(_, answer)| intents::offers_music(answer));
+        let asked = said == Some(action) || another || accepted || intents::music_action_supported(action, transcript);
+        let poem = self.continues_words(transcript);
+        if poem {
+            return Err(Fail::Input("用户说的是刚才的内容，不是音乐，请直接接着说".into()));
+        }
+        if intents::refuses(transcript) || !asked {
+            return refuse();
+        }
+        let source = if text("source").is_empty() { "auto" } else { text("source") };
+        let seconds = arguments.get("seconds").and_then(Value::as_u64).unwrap_or(10).min(600).to_string();
+        let query = match action {
+            MusicAction::Forward | MusicAction::Rewind => &seconds,
+            MusicAction::Switch => source.trim_start_matches("auto"),
+            _ => text("query"),
+        };
+        // A kind of music is no name to search for.
+        if action == MusicAction::Play && intents::is_mood(query) {
+            return self.play_kind(&self.config(), query, source).await.map(|text| json!(text));
+        }
+        match self.control_music(action, query, source).await? {
+            Outcome::Done(text) => Ok(json!(text)),
+            Outcome::Nothing(text) => Err(Fail::Platform(format!("{text}{}", self.songs_to_choose()))),
+        }
+    }
+
+    /// Prices of the last day, also of something the user has not listed.
+    async fn recent_prices(&self, symbol: &str) -> Res<Value> {
+        let (quote, _) = self.look_up(symbol).await.ok_or_else(unknown_quote)?;
+        let symbol = quotes::symbol(&quote).to_string();
+        let listed = self.state.lock().quotes.iter().any(|q| quotes::symbol(q) == symbol);
+        let history = if listed {
+            self.load_history(&symbol).await;
+            self.state.lock().histories.get(&symbol).cloned().unwrap_or_default()
+        } else {
+            quotes::public::history(self.market(&self.config()), Some(&quote), &symbol).await
+        };
+        Ok(quotes::samples(&history))
+    }
+
+    /// What was said at a time or about something.
+    fn find_memory(&self, keyword: &str, when: &str, transcript: &str) -> Res<Value> {
+        if !self.config().memory_enabled {
+            return refuse();
+        }
+        let now = crate::localtime::now();
+        let span = recall::span(when, &now).or_else(|| recall::span(transcript, &now));
+        if keyword.is_empty() && span.is_none() {
+            return refuse();
+        }
+        let all = self.memory.all()?;
+        let (found, elsewhere) = recall::look(&all, keyword, span, 5);
+        let turn = |t: &Turn| json!({"time": recall::moment(t.at, &now), "user": t.transcript, "assistant": t.reply});
+        let turns: Vec<Value> = found.turns.iter().map(turn).collect();
+        let mut value = json!({"facts": found.facts, "conversations": turns});
+        if elsewhere {
+            value["note"] = json!("用户说的那段时间里没有找到，这些是其他时间的。");
+        }
+        Ok(value)
+    }
+
     /// Playback control by voice. Every outcome is a sentence.
     pub async fn control_music(&self, action: MusicAction, query: &str, source: &str) -> Res<Outcome> {
         if matches!(action, MusicAction::Play | MusicAction::Stop) {
@@ -249,8 +340,27 @@ impl Core {
         if action == MusicAction::Stop {
             self.cancel_search();
         }
-        if action == MusicAction::Resume && self.player.is_idle() {
-            return self.play_anything("auto").await.map(Outcome::Done);
+        let view = self.state.lock().here();
+        let step = match action {
+            MusicAction::Next => 1,
+            MusicAction::Previous => -1,
+            _ => 0,
+        };
+        // Stations are changed among themselves.
+        if step != 0 && query == "radio" && self.player.snapshot().source != Some("radio") {
+            return self.surprise("radio", &view).await.map(Outcome::Done);
+        }
+        if self.player.is_idle() && (step != 0 || action == MusicAction::Resume) {
+            if step != 0
+                && let Some(Ok(reply)) = self.player.play_beside(step).await
+            {
+                self.state.lock().view(&view).song_started();
+                return Ok(Outcome::Done(reply));
+            }
+            return self.play_anything("auto", &view).await.map(Outcome::Done);
+        }
+        if action == MusicAction::Next {
+            return self.another_song(&view).await.map(Outcome::Done);
         }
         let seconds = || query.parse::<f64>().unwrap_or(10.0);
         match action {
@@ -259,7 +369,7 @@ impl Core {
             MusicAction::Rewind => return self.go_to(-seconds(), None).await.map(Outcome::Done),
             MusicAction::Restart => return self.go_to(0.0, Some(0.0)).await.map(Outcome::Done),
             MusicAction::Switch if query.is_empty() => {
-                self.turn_shelf(super::pages::SHARED, true);
+                self.turn_shelf(&view, true);
                 let library = self.player.library.tracks();
                 let name = self.state.lock().shelf(&library).name();
                 return Ok(Outcome::Done(format!("已切换到{name}。")));
@@ -268,7 +378,7 @@ impl Core {
             _ => return self.player.command(action, query).await.map(Outcome::Done),
         }
         if query.is_empty() {
-            return self.play_anything(source).await.map(Outcome::Done);
+            return self.play_anything(source, &view).await.map(Outcome::Done);
         }
         self.find_music(query, source, true).await
     }
@@ -291,7 +401,7 @@ impl Core {
 
     /// The weather of a city, its name as the user knows it, and whether it is
     /// one of the user's own.
-    async fn weather_report(&self, city: &str) -> Res<(weather::Report, String, bool)> {
+    pub(super) async fn weather_report(&self, city: &str) -> Res<(weather::Report, String, bool)> {
         let cities = self.config().cities.clone();
         let city = city.trim();
         let own = if matches!(city, "" | "当地" | "本地" | "这里" | "当前城市" | "默认") {
@@ -361,7 +471,7 @@ impl Core {
     }
 
     /// Prices are not refreshed while nobody looks, so do it before answering.
-    async fn fresh_quotes(&self) {
+    pub(super) async fn fresh_quotes(&self) {
         let fresh = self.state.lock().asked.get(&super::Ask::Quotes).is_some_and(|t| t.elapsed().as_secs() < 60);
         if !fresh {
             self.load_quotes().await;

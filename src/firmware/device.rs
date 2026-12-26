@@ -16,8 +16,6 @@ use crate::util::{Fail, Res};
 
 /// USB numbers of the serial port built into the ESP32-S3.
 const BUILT_IN: (u16, u16) = (0x303a, 0x1001);
-/// Those of the chips in the two editions of the M5Paper: CP2104 and CH9102.
-const BRIDGES: [(u16, u16); 2] = [(0x10c4, 0xea60), (0x1a86, 0x55d4)];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Device {
@@ -32,14 +30,10 @@ pub struct Device {
 
 impl Device {
     fn new(port: String, usb: (u16, u16), denied: bool) -> Option<Self> {
-        // The numbers do not say in which device a chip is. Those of the
-        // M5Paper are found on many boards.
-        let (board, name) = match usb {
-            (vendor, _) if vendor == BUILT_IN.0 => (Board::PaperS3, "PaperS3"),
-            _ if BRIDGES.contains(&usb) => (Board::M5Paper, "M5Paper，或其他 ESP32 开发板"),
-            _ => return None,
-        };
-        Some(Self { port, name: name.into(), board, denied, usb })
+        // The numbers belong to the chip. In which device it is, only its
+        // firmware can tell.
+        let board = (usb.0 == BUILT_IN.0).then_some(Board::PaperS3)?;
+        Some(Self { port, name: board.name().into(), board, denied, usb })
     }
 }
 
@@ -143,7 +137,6 @@ fn failed(error: espflash::Error, board: Board) -> Fail {
     // How to start the loader by hand.
     let again = match board {
         Board::PaperS3 => "请按住侧边电源键，等背面红灯闪烁后松开，再试一次。",
-        Board::M5Paper => "请换一根数据线或 USB 口，再试一次。",
     };
     let text = match &error {
         ChipMismatch(..) | ChipDetectError(_) => format!("这个设备不是 {}，没有写入。", board.name()),
@@ -176,13 +169,11 @@ pub fn flash(port: &str, image: &Image, forget_settings: bool, report: &mut dyn 
     }
     let serial = serial.map_err(|e| cannot_open(&e))?;
     // How a board is restarted depends on its USB chip.
-    let usual = if image.board == Board::PaperS3 { BUILT_IN } else { BRIDGES[0] };
-    let (vid, pid) = list().into_iter().find(|d| d.port == port).map_or(usual, |d| d.usb);
+    let (vid, pid) = list().into_iter().find(|d| d.port == port).map_or(BUILT_IN, |d| d.usb);
     let usb = UsbPortInfo { vid, pid, serial_number: None, manufacturer: None, product: None };
     let (chip, speed) = match image.board {
         // The port inside the chip has no speed.
         Board::PaperS3 => (Chip::Esp32s3, None),
-        Board::M5Paper => (Chip::Esp32, Some(460_800)),
     };
     let failed = |error| failed(error, image.board);
     // The port of a test device has no reset lines.

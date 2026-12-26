@@ -99,7 +99,7 @@ impl Kind {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Kind::Weather => "天气",
             Kind::Shares => "股票、基金和指数",
@@ -121,7 +121,7 @@ impl Kind {
     }
 
     /// The service the user prefers.
-    fn preferred(self, config: &Config) -> &str {
+    pub fn preferred(self, config: &Config) -> &str {
         match self {
             Kind::Weather => &config.weather_source,
             Kind::Shares => &config.share_source,

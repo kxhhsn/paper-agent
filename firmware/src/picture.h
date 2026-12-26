@@ -88,6 +88,14 @@ class Picture {
     state_ = Plane;
   }
 
+  // Take a complete page in black and white that the device has drawn itself.
+  void take(const uint8_t *plane) {
+    const uint8_t noShades[HEAD] = {};
+    start(false);
+    add(plane, PLANE_SIZE);
+    add(noShades, HEAD);
+  }
+
   // Take unpacked bytes in their order; false if they make no sense. The
   // first one of a picture has to come from an address divisible by four, and
   // so on.
@@ -107,15 +115,6 @@ class Picture {
   bool complete() const { return state_ == Done; }
   // Everything but the shades is here.
   bool legible() const { return state_ == Pixels || state_ == Done; }
-
-  // Something else was drawn over this part of the panel. Bring the picture
-  // back, if that is possible without asking for it.
-  bool restore(const Rect &r) {
-    if (r.touches(gray)) return false;
-    widen(r, gray);
-    mark(r);
-    return true;
-  }
 
  private:
   enum State { Plane, Head, Pixels, Done, Wrong };

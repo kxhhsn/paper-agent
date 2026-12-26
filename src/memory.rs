@@ -14,7 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::intents::{fact_slot, fact_text, is_remember_request};
+use crate::intents::{claims_action, claims_music, fact_slot, fact_text, is_nothing, is_remember_request};
 use crate::util::{self, Fail, Res, chars, clip, unix_now};
 
 /// Kept for looking things up. A model only sees the latest ones.
@@ -41,6 +41,19 @@ pub struct Turn {
     /// When it was said; 0 in files from before version 1.2.
     #[serde(default, skip_serializing_if = "is_unknown")]
     pub at: i64,
+    /// The program did something for it or looked it up. Missing in files from
+    /// before version 1.5.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
+}
+
+impl Turn {
+    /// Whether the reply tells what the program did or found, or says so. A
+    /// model that reads “正在播放…” as its own words learns to say just that,
+    /// without playing anything.
+    pub fn is_report(&self) -> bool {
+        self.done || claims_action(&self.reply) || claims_music(&self.reply)
+    }
 }
 
 fn is_unknown(at: &i64) -> bool {
@@ -132,7 +145,9 @@ impl Memory {
             // Apply the current limits and secrets to older files as well.
             turns: turns
                 .iter()
-                .map(|t| Turn { transcript: self.sanitize(&t.transcript), reply: self.sanitize(&t.reply), at: t.at })
+                // Models copy what they said before, also when it was nothing.
+                .filter(|t| !is_nothing(&t.reply))
+                .map(|t| Turn { transcript: self.sanitize(&t.transcript), reply: self.sanitize(&t.reply), ..t.clone() })
                 .collect(),
             facts: facts.iter().filter(|f| !f.trim().is_empty()).map(|f| self.sanitize(f)).collect(),
             pending: stored.pending_music.and_then(|p| serde_json::from_value(p).ok()),
@@ -172,9 +187,10 @@ impl Memory {
         self.view(|d| Context { facts: d.facts.clone(), turns: d.turns.clone() })
     }
 
-    pub fn append(&self, transcript: &str, reply: &str) -> Res<()> {
+    /// Keep a question and its answer. `done` as in [`Turn`].
+    pub fn append(&self, transcript: &str, reply: &str, done: bool) -> Res<()> {
         let at = unix_now() as i64;
-        let turn = Turn { transcript: self.sanitize(transcript), reply: self.sanitize(reply), at };
+        let turn = Turn { transcript: self.sanitize(transcript), reply: self.sanitize(reply), at, done };
         self.change(|d| {
             d.turns.push(turn);
             Ok((true, ()))
@@ -309,7 +325,7 @@ pub fn for_model(data: &Context, limit: usize, budget: usize) -> Context {
                 let room = remaining - chars(&transcript) - 1;
                 let skip = chars(&turn.reply).saturating_sub(room);
                 let reply = format!("…{}", turn.reply.chars().skip(skip).collect::<String>());
-                chosen.push(Turn { transcript, reply, at: turn.at });
+                chosen.push(Turn { transcript, reply, ..(*turn).clone() });
             }
             break;
         }
@@ -332,7 +348,7 @@ mod tests {
     #[test]
     fn turns_and_facts_survive_a_restart() {
         let (dir, m) = memory();
-        m.append("你好", "你好呀").unwrap();
+        m.append("你好", "你好呀", false).unwrap();
         assert_eq!(m.remember("帮我记一下，我住在上海").unwrap().as_deref(), Some("我住在上海"));
         assert_eq!(m.remember("记住我住在北京。").unwrap().as_deref(), Some("我住在北京"));
         m.add_fact("我喜欢茶").unwrap();
@@ -351,7 +367,7 @@ mod tests {
     fn secrets_never_reach_the_file() {
         let (dir, m) = memory();
         m.set_secrets(vec!["sk-secret-value".into(), String::new()]);
-        m.append("我的密钥是 sk-secret-value", "api_key=abc123 Bearer xyz.987").unwrap();
+        m.append("我的密钥是 sk-secret-value", "api_key=abc123 Bearer xyz.987", false).unwrap();
         let raw = fs::read_to_string(dir.path().join("memory.json")).unwrap();
         for secret in ["sk-secret-value", "abc123", "xyz.987"] {
             assert!(!raw.contains(secret), "{raw}");
@@ -364,7 +380,7 @@ mod tests {
         let (dir, m) = memory();
         let path = dir.path().join("memory.json");
         fs::write(&path, "{broken").unwrap();
-        assert!(m.append("a", "b").is_err() && m.all().is_err());
+        assert!(m.append("a", "b", false).is_err() && m.all().is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "{broken");
     }
 
@@ -388,7 +404,7 @@ mod tests {
         let turns: Vec<_> = (0..MAX_TURNS + 5).map(|i| json!({"transcript": i.to_string(), "reply": "x"})).collect();
         let path = _dir.path().join("memory.json");
         fs::write(&path, json!({"version": 1, "turns": turns}).to_string()).unwrap();
-        m.append("新的", "x").unwrap();
+        m.append("新的", "x", false).unwrap();
         let all = Memory::new(path).all().unwrap();
         assert_eq!((all.turns.len(), all.turns[0].transcript.as_str(), all.turns[0].at), (MAX_TURNS, "6", 0));
         let last = all.turns.last().unwrap();

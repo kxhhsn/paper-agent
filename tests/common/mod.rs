@@ -2,7 +2,7 @@
 //! application with its own empty data folder and no sound.
 #![allow(dead_code)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,6 +46,8 @@ impl Asked {
 struct Script {
     transcript: String,
     replies: VecDeque<Value>,
+    /// Answers to what the program asks beside the talk, see [`beside`].
+    asides: HashMap<&'static str, VecDeque<String>>,
     asked: Vec<Asked>,
     broken: Vec<&'static str>,
     quotes: Value,
@@ -53,6 +55,13 @@ struct Script {
     speech: usize,
     /// The language model answers that it cannot use tools.
     no_tools: bool,
+}
+
+/// What the program wants to know from the model without talking to anybody.
+fn beside(data: &Value) -> Option<&'static str> {
+    let task = data["messages"][0]["content"].as_str()?;
+    let tasks = [("steps", "变成操作步骤"), ("choice", "从歌单中选出"), ("names", "说出 4 首")];
+    tasks.into_iter().find(|(_, words)| task.contains(words)).map(|(name, _)| name)
 }
 
 /// A second of something that is loud enough to be speech.
@@ -82,6 +91,15 @@ impl Mock {
     }
     pub fn reply_with(&self, message: Value) {
         self.0.lock().replies.push_back(message);
+    }
+    /// The steps for the player that the model makes of the next sentence. It
+    /// makes none of others.
+    pub fn steps(&self, steps: Value) {
+        self.aside("steps", &steps.to_string());
+    }
+    /// Its next answer to one of these: `steps`, `choice` of songs, `names`.
+    pub fn aside(&self, task: &'static str, text: &str) {
+        self.0.lock().asides.entry(task).or_default().push_back(text.into());
     }
     pub fn call_tool(&self, name: &str, arguments: Value) {
         self.reply_with(json!({"content": "", "tool_calls": [{"function": {"name": name, "arguments": arguments}}]}));
@@ -127,8 +145,12 @@ async fn answer(State(mock): State<Mock>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path().to_string();
     let body = to_bytes(body, 32 << 20).await.unwrap().to_vec();
-    let asked = Asked { path: path.clone(), headers: parts.headers, body, at: Instant::now() };
+    let mut asked = Asked { path: path.clone(), headers: parts.headers, body, at: Instant::now() };
     let data = asked.json();
+    let task = beside(&data);
+    if let Some(task) = task {
+        asked.path = task.into();
+    }
     let (transcript, broken, quotes, delay, speech, no_tools) = {
         let mut s = mock.0.lock();
         s.asked.push(asked);
@@ -143,6 +165,11 @@ async fn answer(State(mock): State<Mock>, request: Request) -> Response {
     }
     let next = || mock.0.lock().replies.pop_front().unwrap_or(json!({"content": "没有准备回答"}));
     let json = |value: Value| ([("content-type", "application/json")], value.to_string()).into_response();
+    if let Some(task) = task {
+        let text = mock.0.lock().asides.get_mut(task).and_then(VecDeque::pop_front).unwrap_or("[]".into());
+        let message = json!({"content": text});
+        return json(json!({"message": message, "choices": [{"message": message}], "done": true}));
+    }
     match path.as_str() {
         "/v1/audio/transcriptions" => json(json!({"text": transcript})),
         "/v1/audio/speech" => {
@@ -241,22 +268,36 @@ pub struct Bench {
 impl Bench {
     /// A running application whose services are all replaced by one mock.
     pub async fn new(config: Value) -> Self {
-        Self::build(config, 200.0).await
+        Self::build(config, Audio::silent(200.0)).await
     }
 
     /// One whose music takes as long as it does for a listener.
     pub async fn in_real_time(config: Value) -> Self {
-        Self::build(config, 1.0).await
+        Self::build(config, Audio::silent(1.0)).await
     }
 
-    async fn build(config: Value, speed: f64) -> Self {
+    /// One that uses the speakers of this computer.
+    pub async fn with_sound(config: Value) -> Self {
+        Self::build(config, Audio::default()).await
+    }
+
+    /// One on a computer without a desktop, which others reach over the network.
+    pub async fn on_a_server(config: Value) -> Self {
+        Self::start(config, Audio::silent(200.0), true).await
+    }
+
+    async fn build(config: Value, audio: Audio) -> Self {
+        Self::start(config, audio, false).await
+    }
+
+    async fn start(config: Value, audio: Audio, server: bool) -> Self {
         let mock = Mock::default();
         let url = mock.start().await;
         let dir = tempfile::tempdir().unwrap();
         let music = dir.path().join("music");
         std::fs::create_dir(&music).unwrap();
         let paths = Paths::new(Some(dir.path().join("data")));
-        let (app, requests) = App::new(paths, Http::offline(), Audio::silent(speed));
+        let (app, requests) = App::new(paths, Http::offline(), audio, server);
         let core = app.core.clone();
         // No prices from the internet in tests.
         let mut settings = json!({"quotes": [], "ollama_url": url, "asset_url": url, "music_dir": music});

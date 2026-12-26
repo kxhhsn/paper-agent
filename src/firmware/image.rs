@@ -18,16 +18,14 @@ const MARK: &[u8] = b"PaperAgentFirmware/";
 #[serde(rename_all = "lowercase")]
 pub enum Board {
     PaperS3,
-    M5Paper,
 }
 
 impl Board {
-    pub const ALL: [Self; 2] = [Self::PaperS3, Self::M5Paper];
+    pub const ALL: [Self; 1] = [Self::PaperS3];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::PaperS3 => "PaperS3",
-            Self::M5Paper => "M5Paper",
         }
     }
 
@@ -35,15 +33,13 @@ impl Board {
     pub fn id(self) -> &'static str {
         match self {
             Self::PaperS3 => "papers3",
-            Self::M5Paper => "m5paper",
         }
     }
 
-    /// Identifier of its chip in an image header: ESP32-S3 and ESP32.
+    /// Identifier of its chip in an image header: ESP32-S3.
     fn chip(self) -> u16 {
         match self {
             Self::PaperS3 => 9,
-            Self::M5Paper => 0,
         }
     }
 
@@ -51,7 +47,6 @@ impl Board {
     fn start(self) -> usize {
         match self {
             Self::PaperS3 => 0,
-            Self::M5Paper => 0x1000,
         }
     }
 }
@@ -74,14 +69,14 @@ impl Image {
         if data.len() > LARGEST || data.len() < APPLICATION + SECTOR {
             return input("固件文件的大小不对，请选择发布页里以 paper-agent- 开头的 .bin 文件。");
         }
-        // Only the layout of the ESP32 leaves the first sector empty.
+        // Some chips leave the first sector empty.
         let board = Board::ALL.into_iter().find(|b| {
             program(&data, b.start()) == Some(b.chip()) && data[..b.start()].iter().all(|byte| *byte == 0xff)
         });
         let Some(board) = board else {
             let other = program(&data, 0).or(program(&data, 0x1000)).is_some();
             return input(if other {
-                "这个固件是给别的芯片用的，不能装到 PaperS3 或 M5Paper 上。"
+                "这个固件是给别的设备用的，不能装到 PaperS3 上。"
             } else {
                 "这不是完整的屏幕固件，请选择发布页里以 paper-agent- 开头的 .bin 文件。"
             });
@@ -173,10 +168,11 @@ pub mod tests {
             bad[at] = byte;
             assert!(Image::parse(bad).is_err(), "{at:x}");
         }
-        // Something in front of the bootloader of the older chip.
-        let mut bad = sample(Board::M5Paper, "1");
-        bad[8] = 0;
-        assert!(Image::parse(bad).is_err());
+        // One for the older chip, which begins one sector later.
+        let mut other = vec![0xff; 0x1000];
+        other.extend_from_slice(&good[..good.len() - 0x1000]);
+        (other[0x1000 + 12], other[APPLICATION], other[PARTITIONS]) = (0, 0xe9, 0xaa);
+        assert!(Image::parse(other).is_err_and(|e| e.to_string().contains("别的设备")));
         assert!(Image::parse(vec![0xe9; 100]).is_err());
         let mut unmarked = good;
         unmarked[0x20000] = b'X';

@@ -4,7 +4,7 @@
 //! the document only; nothing is ever fetched.
 
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// `None` when the schema itself cannot be used.
 pub fn valid(schema: &Value, value: &Value) -> Option<bool> {
@@ -48,61 +48,10 @@ fn check(root: &Value, schema: &Value, value: &Value, depth: usize) -> Option<bo
                 }
             }
             _ => match value {
-                Value::Object(_) => object(root, rules, word, rule, value, depth)?,
-                Value::Array(items) => match word.as_str() {
-                    "items" => {
-                        let skip = rules.get("prefixItems").and_then(Value::as_array).map_or(0, Vec::len);
-                        items
-                            .iter()
-                            .skip(skip)
-                            .map(|v| check(root, rule, v, depth + 1))
-                            .collect::<Option<Vec<_>>>()?
-                            .into_iter()
-                            .all(|x| x)
-                    }
-                    "prefixItems" => {
-                        let pairs = rule.as_array()?.iter().zip(items);
-                        pairs
-                            .map(|(s, v)| check(root, s, v, depth + 1))
-                            .collect::<Option<Vec<_>>>()?
-                            .into_iter()
-                            .all(|x| x)
-                    }
-                    "contains" => items
-                        .iter()
-                        .map(|v| check(root, rule, v, depth + 1))
-                        .collect::<Option<Vec<_>>>()?
-                        .into_iter()
-                        .any(|x| x),
-                    "minItems" => items.len() as f64 >= rule.as_f64()?,
-                    "maxItems" => items.len() as f64 <= rule.as_f64()?,
-                    "uniqueItems" => {
-                        rule != &Value::Bool(true)
-                            || items.iter().enumerate().all(|(i, a)| !items[..i].iter().any(|b| same(a, b)))
-                    }
-                    _ => true,
-                },
-                Value::String(text) => match word.as_str() {
-                    "minLength" => text.chars().count() as f64 >= rule.as_f64()?,
-                    "maxLength" => text.chars().count() as f64 <= rule.as_f64()?,
-                    // Patterns this engine cannot express are left to the service.
-                    "pattern" => Regex::new(rule.as_str()?).map_or(true, |p| p.is_match(text)),
-                    _ => true,
-                },
-                Value::Number(number) => {
-                    let n = number.as_f64()?;
-                    match word.as_str() {
-                        "minimum" => n >= rule.as_f64()?,
-                        "maximum" => n <= rule.as_f64()?,
-                        "exclusiveMinimum" => n > rule.as_f64()?,
-                        "exclusiveMaximum" => n < rule.as_f64()?,
-                        "multipleOf" => {
-                            let parts = n / rule.as_f64()?;
-                            (parts - parts.round()).abs() < 1e-9
-                        }
-                        _ => true,
-                    }
-                }
+                Value::Object(map) => object(root, rules, word, rule, map, depth)?,
+                Value::Array(items) => array(root, rules, word, rule, items, depth)?,
+                Value::String(text) => string(word, rule, text)?,
+                Value::Number(number) => amount(word, rule, number.as_f64()?)?,
                 _ => true,
             },
         };
@@ -113,10 +62,61 @@ fn check(root: &Value, schema: &Value, value: &Value, depth: usize) -> Option<bo
     Some(true)
 }
 
-fn object(
-    root: &Value, rules: &serde_json::Map<String, Value>, word: &str, rule: &Value, value: &Value, depth: usize,
+/// Whether a list follows one rule for lists. Others are fulfilled.
+fn array(
+    root: &Value, rules: &Map<String, Value>, word: &str, rule: &Value, items: &[Value], depth: usize,
 ) -> Option<bool> {
-    let map = value.as_object()?;
+    let each = |schema: &Value, v: &Value| check(root, schema, v, depth + 1);
+    Some(match word {
+        "items" => {
+            let skip = rules.get("prefixItems").and_then(Value::as_array).map_or(0, Vec::len);
+            let fit: Option<Vec<bool>> = items.iter().skip(skip).map(|v| each(rule, v)).collect();
+            !fit?.contains(&false)
+        }
+        "prefixItems" => {
+            let fit: Option<Vec<bool>> = rule.as_array()?.iter().zip(items).map(|(s, v)| each(s, v)).collect();
+            !fit?.contains(&false)
+        }
+        "contains" => {
+            let fit: Option<Vec<bool>> = items.iter().map(|v| each(rule, v)).collect();
+            fit?.contains(&true)
+        }
+        "minItems" => items.len() as f64 >= rule.as_f64()?,
+        "maxItems" => items.len() as f64 <= rule.as_f64()?,
+        "uniqueItems" => {
+            rule != &Value::Bool(true) || items.iter().enumerate().all(|(i, a)| !items[..i].iter().any(|b| same(a, b)))
+        }
+        _ => true,
+    })
+}
+
+fn string(word: &str, rule: &Value, text: &str) -> Option<bool> {
+    Some(match word {
+        "minLength" => text.chars().count() as f64 >= rule.as_f64()?,
+        "maxLength" => text.chars().count() as f64 <= rule.as_f64()?,
+        // Patterns this engine cannot express are left to the service.
+        "pattern" => Regex::new(rule.as_str()?).map_or(true, |p| p.is_match(text)),
+        _ => true,
+    })
+}
+
+fn amount(word: &str, rule: &Value, n: f64) -> Option<bool> {
+    Some(match word {
+        "minimum" => n >= rule.as_f64()?,
+        "maximum" => n <= rule.as_f64()?,
+        "exclusiveMinimum" => n > rule.as_f64()?,
+        "exclusiveMaximum" => n < rule.as_f64()?,
+        "multipleOf" => {
+            let parts = n / rule.as_f64()?;
+            (parts - parts.round()).abs() < 1e-9
+        }
+        _ => true,
+    })
+}
+
+fn object(
+    root: &Value, rules: &Map<String, Value>, word: &str, rule: &Value, map: &Map<String, Value>, depth: usize,
+) -> Option<bool> {
     let patterns = || -> Vec<(Regex, &Value)> {
         let list = rules.get("patternProperties").and_then(Value::as_object);
         list.map(|m| m.iter().filter_map(|(k, v)| Some((Regex::new(k).ok()?, v))).collect()).unwrap_or_default()

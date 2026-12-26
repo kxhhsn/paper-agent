@@ -20,7 +20,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
-use super::{Feed, Speaker, Spec, Use, Volume, VolumeKey};
+use super::{Feed, Speaker, Spec, Use, Volume, VolumeKey, step};
 use crate::util::{Fail, Res};
 
 const ALL: u32 = u32::MAX;
@@ -40,6 +40,9 @@ enum Op {
     /// The feed has new samples or has ended.
     Pump(u32),
     Detach(u32),
+    /// Sound that is recorded goes into a feed.
+    Listen(u32, Arc<Feed>),
+    Unlisten(u32),
     Incoming(Descriptor, Vec<u8>),
     Lost,
 }
@@ -78,6 +81,40 @@ pub struct Stream {
     stopped: AtomicBool,
 }
 
+/// Nobody hears what is played into this sink, so that it can be recorded and
+/// sent to a NOTE4.
+pub const QUIET: &str = "paper_agent_note4";
+
+/// Sound of other programs on its way into a feed, until it is dropped.
+pub struct Recording {
+    handle: Handle,
+    channel: u32,
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let _ = self.handle.ops.send(Op::Unlisten(self.channel));
+    }
+}
+
+/// Whether this program started another one, directly or not.
+fn is_ours(process: u32) -> bool {
+    let parent = |process: u32| -> Option<u32> {
+        let text = std::fs::read_to_string(format!("/proc/{process}/stat")).ok()?;
+        // The name may contain anything, but it ends with the last bracket.
+        text.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+    };
+    let mut above = parent(process);
+    for _ in 0..8 {
+        match above {
+            Some(process) if process == std::process::id() => return true,
+            Some(process) if process > 1 => above = parent(process),
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn unavailable() -> Fail {
     Fail::Service("无法连接系统音频服务，请检查 PipeWire 或 PulseAudio。".into())
 }
@@ -107,7 +144,13 @@ impl Server {
             return Ok(handle.clone());
         }
         let handle = timeout(PATIENCE, connect()).await.map_err(|_| unavailable())?.map_err(|e| {
-            warn!("音频服务连接失败：{e}");
+            // Some computers never have sound. Once is enough to know that.
+            static TOLD: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
+            let mut told = TOLD.lock();
+            if *told != e {
+                warn!("音频服务连接失败：{e}");
+                *told = e;
+            }
             unavailable()
         })?;
         *slot = Some(handle.clone());
@@ -171,12 +214,105 @@ impl Server {
         let default = server.default_sink_name.unwrap_or_default();
         Ok(sinks
             .iter()
+            .filter(|sink| sink.name.to_bytes() != QUIET.as_bytes())
             .map(|sink| Speaker {
                 name: sink.name.to_string_lossy().into_owned(),
                 description: sink.description.as_deref().unwrap_or(&sink.name).to_string_lossy().into_owned(),
                 default: sink.name == default,
             })
             .collect())
+    }
+
+    async fn quiet_sink(&self, handle: &Handle) -> Result<protocol::SinkInfo, String> {
+        let query = protocol::GetSinkInfo { index: None, name: CString::new(QUIET).ok() };
+        handle.ask(Command::GetSinkInfo(query)).await
+    }
+
+    /// Record what is played into the quiet sink, which is made if needed.
+    pub async fn record(&self, spec: Spec, feed: Arc<Feed>) -> Res<Recording> {
+        let failed = |e: String| {
+            warn!("无法转接声音：{e}");
+            Fail::Service("系统音频服务无法把网页播放器的声音转到 NOTE4，请改为由电脑播放。".into())
+        };
+        let handle = self.handle().await?;
+        if self.quiet_sink(&handle).await.is_err() {
+            let arguments = format!(
+                "sink_name={QUIET} rate={} channels={} channel_map=mono sink_properties=device.description=NOTE4",
+                spec.rate, spec.channels
+            );
+            let module = protocol::LoadModuleParams {
+                name: c"module-null-sink".into(),
+                arguments: CString::new(arguments).ok(),
+            };
+            handle.call(Command::LoadModule(module)).await.map_err(failed)?;
+        }
+        let mut props = protocol::Props::new();
+        props.set(Prop::MediaName, c"NOTE4");
+        let piece = (spec.bytes_per_second() * 20 / 1000) as u32;
+        let params = protocol::RecordStreamParams {
+            sample_spec: protocol::SampleSpec {
+                format: protocol::SampleFormat::Float32Le,
+                channels: spec.channels,
+                sample_rate: spec.rate,
+            },
+            channel_map: protocol::ChannelMap::mono(),
+            source_name: CString::new(format!("{QUIET}.monitor")).ok(),
+            buffer_attr: protocol::stream::BufferAttr { max_length: ALL, fragment_size: piece, ..Default::default() },
+            flags: protocol::stream::StreamFlags { adjust_latency: true, ..Default::default() },
+            props,
+            ..Default::default()
+        };
+        // The new sink may need a moment.
+        let mut result = Err(String::new());
+        for _ in 0..20 {
+            result = handle.ask(Command::CreateRecordStream(params.clone())).await;
+            if result.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let reply: protocol::CreateRecordStreamReply = result.map_err(failed)?;
+        handle.ops.send(Op::Listen(reply.channel, feed)).map_err(|_| unavailable())?;
+        Ok(Recording { handle, channel: reply.channel })
+    }
+
+    /// Let the pages this program shows be heard at another speaker; empty for
+    /// the usual one.
+    pub async fn route(&self, target: &str) -> Res<()> {
+        let handle = self.handle().await?;
+        let failed = |_| unavailable();
+        let target = if target.is_empty() {
+            let server: protocol::ServerInfo = handle.ask(Command::GetServerInfo).await.map_err(failed)?;
+            server.default_sink_name.unwrap_or_default()
+        } else {
+            CString::new(target).unwrap_or_default()
+        };
+        let query = protocol::GetSinkInfo { index: None, name: Some(target.clone()) };
+        let sink: protocol::SinkInfo = handle.ask(Command::GetSinkInfo(query)).await.map_err(failed)?;
+        let inputs: Vec<protocol::SinkInputInfo> = handle.ask(Command::GetSinkInputInfoList).await.map_err(failed)?;
+        for input in inputs.iter().filter(|input| input.sink_index != sink.index) {
+            let process = input.props.get(Prop::ApplicationProcessId).and_then(|id| std::str::from_utf8(id).ok());
+            let process = process.and_then(|id| id.trim_end_matches('\0').parse().ok());
+            if process.is_some_and(is_ours) {
+                let to = protocol::MoveStreamParams {
+                    index: Some(input.index),
+                    device_index: None,
+                    device_name: Some(target.clone()),
+                };
+                handle.call(Command::MoveSinkInput(to)).await.map_err(failed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Leave nothing behind.
+    pub async fn close(&self) {
+        let Some(handle) = self.0.lock().await.clone().filter(|h| !h.ops.is_closed()) else { return };
+        if let Ok(sink) = self.quiet_sink(&handle).await
+            && let Some(module) = sink.owner_module_index
+        {
+            let _ = handle.call(Command::UnloadModule(module)).await;
+        }
     }
 
     pub async fn volume(&self, key: VolumeKey) -> Res<Volume> {
@@ -187,18 +323,13 @@ impl Server {
         let info: protocol::SinkInfo = handle.ask(Command::GetSinkInfo(query)).await.map_err(fail)?;
         let norm = protocol::Volume::NORM.as_u32() as f64;
         let old = info.cvolume.channels().iter().map(|v| v.as_u32()).max().unwrap_or(0) as f64 / norm;
-        let (level, muted) = match key {
-            // Never raise above 100 %, but leave a louder setting made elsewhere alone.
-            VolumeKey::Up => ((old + 0.05).min(old.max(1.0)), info.muted),
-            VolumeKey::Down => ((old - 0.05).max(0.0), info.muted),
-            VolumeKey::Mute => (old, !info.muted),
-        };
-        if key == VolumeKey::Mute {
-            let params = protocol::SetDeviceMuteParams { device_index: None, device_name: Some(sink), mute: muted };
+        let (level, muted) = step(old, info.muted, key);
+        if muted != info.muted {
+            let sink = Some(sink.clone());
+            let params = protocol::SetDeviceMuteParams { device_index: None, device_name: sink, mute: muted };
             handle.call(Command::SetSinkMute(params)).await.map_err(fail)?;
-        } else {
-            // Steps land on whole multiples of five, as a listener expects.
-            let level = (level * 20.0).round() / 20.0;
+        }
+        if level != old {
             let mut volume = protocol::ChannelVolume::empty();
             for channel in info.cvolume.channels() {
                 let balance = if old > 0.0 { channel.as_u32() as f64 / norm / old } else { 1.0 };
@@ -206,7 +337,6 @@ impl Server {
             }
             let params = protocol::SetDeviceVolumeParams { device_index: None, device_name: Some(sink), volume };
             handle.call(Command::SetSinkVolume(params)).await.map_err(fail)?;
-            return Ok(Volume { percent: (level * 100.0).round() as u32, muted });
         }
         Ok(Volume { percent: (level * 100.0).round() as u32, muted })
     }
@@ -323,6 +453,8 @@ struct Link {
     streams: HashMap<u32, Playing>,
     /// Requests that arrived before the stream was attached.
     early: HashMap<u32, usize>,
+    /// Where recorded sound goes.
+    listening: HashMap<u32, Arc<Feed>>,
 }
 
 async fn run(socket: OwnedWriteHalf, mut queue: mpsc::UnboundedReceiver<Op>, version: Arc<AtomicU16>) {
@@ -335,6 +467,7 @@ async fn run(socket: OwnedWriteHalf, mut queue: mpsc::UnboundedReceiver<Op>, ver
         drains: HashMap::new(),
         streams: HashMap::new(),
         early: HashMap::new(),
+        listening: HashMap::new(),
     };
     while let Some(op) = queue.recv().await {
         if link.handle(op).await.is_err() {
@@ -375,9 +508,18 @@ impl Link {
                     self.send(&Command::DeletePlaybackStream(channel)).await?;
                 }
             }
+            Op::Listen(channel, feed) => drop(self.listening.insert(channel, feed)),
+            Op::Unlisten(channel) => {
+                if self.listening.remove(&channel).is_some() {
+                    self.send(&Command::DeleteRecordStream(channel)).await?;
+                }
+            }
             Op::Incoming(desc, body) => {
                 if desc.channel == ALL {
                     self.receive(&body).await?;
+                } else if let Some(feed) = self.listening.get(&desc.channel) {
+                    // What has no room is late already.
+                    let _ = feed.offer(&body);
                 }
             }
             Op::Lost => return Err(std::io::ErrorKind::ConnectionAborted.into()),
@@ -416,6 +558,7 @@ impl Link {
                 }
                 self.pump(channel).await?;
             }
+            Command::RecordStreamKilled(channel) => drop(self.listening.remove(&channel)),
             Command::PlaybackStreamKilled(channel) => {
                 if let Some(playing) = self.streams.remove(&channel) {
                     playing.feed.close();
