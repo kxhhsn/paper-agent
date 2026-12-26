@@ -363,6 +363,15 @@ impl Bench {
     }
 }
 
+/// The time is part of the pictures. A test that compares an earlier one with
+/// a later one must not meet the change of the minute.
+pub async fn within_a_minute(seconds: u64) {
+    let left = 60 - paper_agent::localtime::now().second().clamp(0, 59) as u64;
+    if left < seconds {
+        tokio::time::sleep(Duration::from_secs(left + 1)).await;
+    }
+}
+
 /// The last picture's answer without repeated line breaks.
 pub fn last_reply(seen: &[(String, String, String)]) -> &str {
     seen.last().map_or("", |s| s.2.as_str())

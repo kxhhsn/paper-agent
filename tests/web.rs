@@ -5,7 +5,7 @@ mod common;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use common::Bench;
+use common::{Bench, within_a_minute};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 async fn the_panel_gets_pictures_and_sends_touches() {
     let b = Bench::new(json!({"screens": [{"id": "ip:192.168.1.50"}]})).await;
     let panel = "192.168.1.50";
+    within_a_minute(8).await;
     let (status, headers, body) = b.request("GET", "/api/picture?after=-1", Value::Null, panel, &[]).await;
     assert_eq!(status, 200);
     let version: i64 = headers["x-frame-version"].to_str().unwrap().parse().unwrap();
@@ -69,6 +70,7 @@ async fn a_waiting_panel_gets_the_next_picture_at_once() {
         ("x-paper-signal", "-52"),
     ];
     let get = async |path: &str| b.request("GET", path, Value::Null, "192.168.1.50", &about).await;
+    within_a_minute(8).await;
     let version = get("/api/picture?after=-1&wait=10").await.1["x-frame-version"].to_str().unwrap().to_string();
     let started = std::time::Instant::now();
     let waiting = format!("/api/picture?after={version}&wait=10");
@@ -107,6 +109,7 @@ async fn every_screen_can_have_its_own_page() {
         let (status, headers, body) = b.request("GET", &path, Value::Null, "192.168.1.50", &[("x-paper-id", id)]).await;
         (status, headers["x-frame-version"].to_str().unwrap().to_string(), body)
     };
+    within_a_minute(8).await;
     let (_, kitchen, music) = frame("aaaa00000001", "-1").await;
     let (_, study, home) = frame("aaaa00000002", "-1").await;
     let (_, shared, same) = frame("aaaa00000003", "-1").await;
@@ -162,6 +165,7 @@ async fn without_the_main_screen_the_remote_moves_another() {
         tokio::time::sleep(Duration::from_millis(40)).await;
     };
     // Only the second one is switched on.
+    within_a_minute(8).await;
     let home = ask("aaaa00000002").await;
     press("KEY_TV").await;
     let clock = ask("aaaa00000002").await;
@@ -216,6 +220,7 @@ async fn any_browser_can_be_a_screen() {
     assert!(headers.contains_key("x-agent-id"));
     // The weather page changes once more when nothing could be read.
     tokio::time::sleep(Duration::from_millis(150)).await;
+    within_a_minute(8).await;
     let version = ask(&[]).await.1["x-frame-version"].to_str().unwrap().to_string();
     let path = format!("/api/screen.png?after={version}&wait=10");
     let started = std::time::Instant::now();
@@ -603,6 +608,7 @@ async fn the_start_page_can_be_arranged_while_the_screens_show_something_else() 
     let picture = async |query: &str| {
         b.request("GET", &format!("/api/preview.png{query}"), Value::Null, "127.0.0.1", &[]).await.2
     };
+    within_a_minute(8).await;
     let start = picture("?page=home").await;
     b.core.action("", "open_music", false).await.unwrap();
     assert_ne!(picture("").await, start);

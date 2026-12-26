@@ -6,8 +6,8 @@ mod note;
 
 use std::time::{Duration, Instant};
 
-use common::{Bench, last_reply};
-use note::{ID, Note, settings, settled, state, talk, until, within_a_minute};
+use common::{Bench, last_reply, within_a_minute};
+use note::{ID, Note, settings, settled, state, talk, until};
 use serde_json::{Value, json};
 
 const UP: u8 = 1;

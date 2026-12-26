@@ -452,15 +452,6 @@ pub async fn talk(b: &Bench, note: &Note, pcm: &[i16], missing: &[u32]) -> Vec<(
     tokio::join!(watching, note.say(pcm, missing)).0
 }
 
-/// The time is part of the pictures. A test that compares an earlier one with
-/// a later one must not meet the change of the minute.
-pub async fn within_a_minute(seconds: u64) {
-    let left = 60 - paper_agent::localtime::now().second().clamp(0, 59) as u64;
-    if left < seconds {
-        tokio::time::sleep(Duration::from_secs(left + 1)).await;
-    }
-}
-
 /// Wait until the device shows what it should.
 pub async fn settled(b: &Bench, note: &Note) -> Vec<u8> {
     until("the device does not follow", async || {

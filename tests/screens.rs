@@ -5,7 +5,7 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::Bench;
+use common::{Bench, within_a_minute};
 use serde_json::{Value, json};
 
 const REMOTE: &str = "AA:BB:CC:DD:EE:FF";
@@ -94,6 +94,7 @@ async fn everything_that_looks_like_a_button_is_one() {
     let remotes = json!([{"address": REMOTE, "name": "小米蓝牙语音遥控器"}]);
     let b = Bench::new(with_screens(json!({"remotes": remotes, "cities": ["上海", "昆山", "北京"]}))).await;
     let panel = Panel { bench: &b, id: "aaaa00000001", battery: "83" };
+    within_a_minute(10).await;
     panel.touch(750, 200).await;
     assert_eq!(page(&b).await, "weather");
     let now = panel.picture().await;
@@ -192,6 +193,7 @@ async fn sources_are_switched_on_the_screen() {
     }
     panel.touch(28 + 70, 108).await;
     // A long list is turned over with the buttons below it.
+    within_a_minute(8).await;
     let first = panel.picture().await;
     panel.tap(NEXT).await;
     let second = panel.picture().await;
@@ -283,6 +285,7 @@ async fn songs_go_forward_and_back() {
 async fn the_start_page_shows_the_charge_of_its_own_screen() {
     let b = Bench::new(with_screens(json!({}))).await;
     let one = Panel { bench: &b, id: "aaaa00000001", battery: "83" };
+    within_a_minute(8).await;
     let full = one.picture().await;
     let preview = async |query: &str| {
         b.request("GET", &format!("/api/preview.png?{query}"), Value::Null, "127.0.0.1", &[]).await.2
@@ -362,6 +365,7 @@ async fn cards_lead_to_what_they_show() {
     // The way back is the one that was taken.
     panel.touch(150, 200).await;
     assert_eq!(page(&b).await, "calendar");
+    within_a_minute(8).await;
     let now = panel.picture().await;
     panel.tap(NEXT).await;
     let next = panel.picture().await;
